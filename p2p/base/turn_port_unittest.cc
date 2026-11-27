@@ -1454,7 +1454,10 @@ TEST_F(TurnPortTest, UnknownAttributesFromUnpairedPortDoesNotCrash) {
                                                   Port::ORIGIN_MESSAGE);
   ASSERT_TRUE(conn != nullptr);
   time_controller_.AdvanceTime(kSimulatedRtt);
-  ASSERT_TRUE(HasPermission(udp_port_->Candidates()[0].address().ipaddr()));
+  // RingRTC change to get a0134baf201d4dc766610508db75263b79c9874d more
+  // quickly; go back to upstream version after M158 merge
+  // (35de85922d5bd2bd0a6d8b935a8f5717c6d1906d adds this method).
+  // ASSERT_TRUE(HasPermission(udp_port_->Candidates()[0].address().ipaddr()));
 
   // Create a socket on the same IP address as `udp_port_`, but on a different
   // port. The TURN server will relay packets from it since permissions are
