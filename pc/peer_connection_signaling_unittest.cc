@@ -23,6 +23,8 @@
 #include <utility>
 #include <vector>
 
+#include "absl/base/nullability.h"
+#include "absl/functional/any_invocable.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_replace.h"
 #include "absl/strings/string_view.h"
@@ -40,6 +42,8 @@
 #include "api/rtp_sender_interface.h"
 #include "api/rtp_transceiver_interface.h"
 #include "api/scoped_refptr.h"
+#include "api/set_local_description_observer_interface.h"
+#include "api/set_remote_description_observer_interface.h"
 #include "api/units/time_delta.h"
 #include "api/video_codecs/video_decoder_factory_template.h"
 #include "api/video_codecs/video_decoder_factory_template_dav1d_adapter.h"
@@ -68,10 +72,6 @@
 #include "test/gtest.h"
 #include "test/run_loop.h"
 #include "test/wait_until.h"
-
-#ifdef WEBRTC_ANDROID
-#include "pc/test/android_test_initializer.h"
-#endif
 
 namespace webrtc {
 
@@ -121,6 +121,81 @@ class ExecuteFunctionOnCreateSessionDescriptionObserver
   std::function<void(SessionDescriptionInterface*)> function_;
 };
 
+class DeferredCreateSessionDescriptionObserver
+    : public MockCreateSessionDescriptionObserver {
+ public:
+  void OnOperationComplete(absl::AnyInvocable<void() &&> callback) override {
+    RTC_DCHECK(!operation_complete_callback_);
+    operation_complete_callback_ = std::move(callback);
+  }
+
+  bool result_delivery_pending() const {
+    return operation_complete_callback_ != nullptr;
+  }
+
+  void CompleteResultDelivery() {
+    RTC_CHECK(operation_complete_callback_);
+    std::exchange(operation_complete_callback_, nullptr)();
+  }
+
+ private:
+  absl::AnyInvocable<void() &&> operation_complete_callback_;
+};
+
+class DeferredSetLocalDescriptionObserver
+    : public FakeSetLocalDescriptionObserver {
+ public:
+  void OnOperationComplete(absl::AnyInvocable<void() &&> callback) override {
+    RTC_DCHECK(!operation_complete_callback_);
+    operation_complete_callback_ = std::move(callback);
+  }
+
+  bool result_delivery_pending() const {
+    return operation_complete_callback_ != nullptr;
+  }
+
+  void CompleteResultDelivery() {
+    RTC_CHECK(operation_complete_callback_);
+    std::exchange(operation_complete_callback_, nullptr)();
+  }
+
+ private:
+  absl::AnyInvocable<void() &&> operation_complete_callback_;
+};
+
+// Closes the PeerConnection when a SetLocalDescription() or
+// SetRemoteDescription() operation completes.
+class CloseOnSetDescriptionCompleteObserver
+    : public SetLocalDescriptionObserverInterface,
+      public SetRemoteDescriptionObserverInterface {
+ public:
+  explicit CloseOnSetDescriptionCompleteObserver(
+      PeerConnectionInterface* absl_nonnull pc)
+      : pc_(pc) {}
+
+  bool called() const { return called_; }
+
+  // SetLocalDescriptionObserverInterface implementation.
+  void OnSetLocalDescriptionComplete(RTCError error) override {
+    OnSetDescriptionComplete(std::move(error));
+  }
+
+  // SetRemoteDescriptionObserverInterface implementation.
+  void OnSetRemoteDescriptionComplete(RTCError error) override {
+    OnSetDescriptionComplete(std::move(error));
+  }
+
+ private:
+  void OnSetDescriptionComplete(RTCError error) {
+    EXPECT_TRUE(error.ok()) << error.message();
+    called_ = true;
+    pc_->Close();
+  }
+
+  PeerConnectionInterface* absl_nonnull const pc_;
+  bool called_ = false;
+};
+
 class PeerConnectionSignalingBaseTest : public ::testing::Test {
  protected:
   typedef std::unique_ptr<PeerConnectionWrapperForSignalingTest> WrapperPtr;
@@ -129,11 +204,8 @@ class PeerConnectionSignalingBaseTest : public ::testing::Test {
       : vss_(new VirtualSocketServer()),
         main_(vss_.get()),
         sdp_semantics_(sdp_semantics) {
-#ifdef WEBRTC_ANDROID
-    InitializeAndroidObjects();
-#endif
     pc_factory_ = CreatePeerConnectionFactory(
-        Thread::Current(), Thread::Current(), Thread::Current(),
+        Thread::Current(), Thread::Current(),
         scoped_refptr<AudioDeviceModule>(FakeAudioCaptureModule::Create()),
         CreateBuiltinAudioEncoderFactory(), CreateBuiltinAudioDecoderFactory(),
         std::make_unique<VideoEncoderFactoryTemplate<
@@ -353,9 +425,34 @@ TEST_P(PeerConnectionSignalingStateTest, CreateOffer) {
   if (wrapper->signaling_state() != SignalingState::kClosed) {
     EXPECT_TRUE(wrapper->CreateOffer());
   } else {
-    std::string error;
-    ASSERT_FALSE(wrapper->CreateOffer(RTCOfferAnswerOptions(), &error));
-    EXPECT_EQ(error, "CreateOffer called when PeerConnection is closed.");
+    auto observer = make_ref_counted<MockCreateSessionDescriptionObserver>();
+    wrapper->pc()->CreateOffer(observer.get(), RTCOfferAnswerOptions());
+    EXPECT_TRUE(observer->called());
+    EXPECT_EQ(observer->error(),
+              "CreateOffer called when PeerConnection is closed.");
+  }
+}
+
+TEST_P(PeerConnectionSignalingStateTest,
+       CreateOfferWithWebApiSignalingStateRestriction) {
+  auto wrapper = CreatePeerConnectionUnderTest();
+  RTCOfferAnswerOptions options;
+  options.restrict_offer_to_stable_or_have_local_offer = true;
+  if (wrapper->signaling_state() == SignalingState::kStable ||
+      wrapper->signaling_state() == SignalingState::kHaveLocalOffer) {
+    EXPECT_TRUE(wrapper->CreateOffer(options));
+  } else {
+    auto observer = make_ref_counted<MockCreateSessionDescriptionObserver>();
+    wrapper->pc()->CreateOffer(observer.get(), options);
+    EXPECT_TRUE(observer->called());
+    if (wrapper->signaling_state() == SignalingState::kClosed) {
+      EXPECT_EQ(observer->error(),
+                "CreateOffer called when PeerConnection is closed.");
+    } else {
+      EXPECT_EQ(observer->error(),
+                "PeerConnection cannot create an offer in a state other than "
+                "stable or have-local-offer.");
+    }
   }
 }
 
@@ -365,11 +462,17 @@ TEST_P(PeerConnectionSignalingStateTest, CreateAnswer) {
       wrapper->signaling_state() == SignalingState::kHaveRemoteOffer) {
     EXPECT_TRUE(wrapper->CreateAnswer());
   } else {
-    std::string error;
-    ASSERT_FALSE(wrapper->CreateAnswer(RTCOfferAnswerOptions(), &error));
-    EXPECT_EQ(error,
-              "PeerConnection cannot create an answer in a state other than "
-              "have-remote-offer or have-local-pranswer.");
+    auto observer = make_ref_counted<MockCreateSessionDescriptionObserver>();
+    wrapper->pc()->CreateAnswer(observer.get(), RTCOfferAnswerOptions());
+    EXPECT_TRUE(observer->called());
+    if (wrapper->signaling_state() == SignalingState::kClosed) {
+      EXPECT_EQ(observer->error(),
+                "CreateAnswer called when PeerConnection is closed.");
+    } else {
+      EXPECT_EQ(observer->error(),
+                "PeerConnection cannot create an answer in a state other "
+                "than have-remote-offer or have-local-pranswer.");
+    }
   }
 }
 
@@ -736,6 +839,41 @@ TEST_P(PeerConnectionSignalingTest, SetRemoteDescriptionExecutesImmediately) {
   EXPECT_EQ(2u, callee->pc()->GetReceivers().size());
 }
 
+// Regression tests for https://issues.webrtc.org/572454338: the observer of a
+// SetLocalDescription() or SetRemoteDescription() operation may close the
+// PeerConnection from its completion callback.
+TEST_P(PeerConnectionSignalingTest, CloseInSetLocalOfferCompleteCallback) {
+  auto caller = CreatePeerConnectionWithAudioVideo();
+  auto observer =
+      make_ref_counted<CloseOnSetDescriptionCompleteObserver>(caller->pc());
+  caller->pc()->SetLocalDescription(caller->CreateOffer(), observer);
+  EXPECT_TRUE(observer->called());
+  EXPECT_EQ(caller->signaling_state(), PeerConnectionInterface::kClosed);
+}
+
+TEST_P(PeerConnectionSignalingTest, CloseInSetLocalAnswerCompleteCallback) {
+  auto caller = CreatePeerConnectionWithAudioVideo();
+  auto callee = CreatePeerConnectionWithAudioVideo();
+  ASSERT_TRUE(callee->SetRemoteDescription(caller->CreateOfferAndSetAsLocal()));
+  auto observer =
+      make_ref_counted<CloseOnSetDescriptionCompleteObserver>(callee->pc());
+  callee->pc()->SetLocalDescription(callee->CreateAnswer(), observer);
+  EXPECT_TRUE(observer->called());
+  EXPECT_EQ(callee->signaling_state(), PeerConnectionInterface::kClosed);
+}
+
+TEST_P(PeerConnectionSignalingTest, CloseInSetRemoteAnswerCompleteCallback) {
+  auto caller = CreatePeerConnectionWithAudioVideo();
+  auto callee = CreatePeerConnectionWithAudioVideo();
+  ASSERT_TRUE(callee->SetRemoteDescription(caller->CreateOfferAndSetAsLocal()));
+  auto observer =
+      make_ref_counted<CloseOnSetDescriptionCompleteObserver>(caller->pc());
+  caller->pc()->SetRemoteDescription(callee->CreateAnswerAndSetAsLocal(),
+                                     observer);
+  EXPECT_TRUE(observer->called());
+  EXPECT_EQ(caller->signaling_state(), PeerConnectionInterface::kClosed);
+}
+
 TEST_P(PeerConnectionSignalingTest, CreateOfferBlocksSetRemoteDescription) {
   auto caller = CreatePeerConnectionWithAudioVideo();
   auto callee = CreatePeerConnection();
@@ -765,6 +903,70 @@ TEST_P(PeerConnectionSignalingTest, CreateOfferBlocksSetRemoteDescription) {
   // Now that the offer has been completed, SetRemoteDescription() will have
   // been executed next in the chain.
   EXPECT_EQ(2u, callee->pc()->GetReceivers().size());
+}
+
+TEST_P(PeerConnectionSignalingTest,
+       CreateOfferWaitsForResultDeliveryBeforeStartingNextOperation) {
+  auto pc = CreatePeerConnection();
+  auto queued_observer =
+      make_ref_counted<MockCreateSessionDescriptionObserver>();
+  auto offer_observer =
+      make_ref_counted<DeferredCreateSessionDescriptionObserver>();
+
+  pc->pc()->CreateOffer(offer_observer.get(), RTCOfferAnswerOptions());
+  pc->pc()->CreateAnswer(queued_observer.get(), RTCOfferAnswerOptions());
+
+  EXPECT_TRUE(WaitUntil([&] { return offer_observer->called(); },
+                        {.timeout = TimeDelta::Millis(kWaitTimeout)}));
+  ASSERT_TRUE(offer_observer->result_delivery_pending());
+  EXPECT_FALSE(queued_observer->called());
+
+  offer_observer->CompleteResultDelivery();
+  EXPECT_TRUE(WaitUntil([&] { return queued_observer->called(); },
+                        {.timeout = TimeDelta::Millis(kWaitTimeout)}));
+}
+
+TEST_P(PeerConnectionSignalingTest,
+       CreateAnswerWaitsForResultDeliveryBeforeStartingNextOperation) {
+  auto caller = CreatePeerConnection();
+  auto callee = CreatePeerConnection();
+  ASSERT_TRUE(callee->SetRemoteDescription(caller->CreateOffer()));
+
+  auto queued_observer =
+      make_ref_counted<MockCreateSessionDescriptionObserver>();
+  auto answer_observer =
+      make_ref_counted<DeferredCreateSessionDescriptionObserver>();
+
+  callee->pc()->CreateAnswer(answer_observer.get(), RTCOfferAnswerOptions());
+  callee->pc()->CreateOffer(queued_observer.get(), RTCOfferAnswerOptions());
+
+  EXPECT_TRUE(WaitUntil([&] { return answer_observer->called(); },
+                        {.timeout = TimeDelta::Millis(kWaitTimeout)}));
+  ASSERT_TRUE(answer_observer->result_delivery_pending());
+  EXPECT_FALSE(queued_observer->called());
+
+  answer_observer->CompleteResultDelivery();
+  EXPECT_TRUE(WaitUntil([&] { return queued_observer->called(); },
+                        {.timeout = TimeDelta::Millis(kWaitTimeout)}));
+}
+
+TEST_P(PeerConnectionSignalingTest,
+       SetLocalDescriptionWaitsForResultDeliveryBeforeStartingNextOperation) {
+  auto pc = CreatePeerConnection();
+  auto observer = make_ref_counted<DeferredSetLocalDescriptionObserver>();
+  pc->pc()->SetLocalDescription(pc->CreateOffer(), observer);
+
+  ASSERT_TRUE(observer->called());
+  ASSERT_TRUE(observer->result_delivery_pending());
+
+  auto queued_observer =
+      make_ref_counted<MockCreateSessionDescriptionObserver>();
+  pc->pc()->CreateOffer(queued_observer.get(), RTCOfferAnswerOptions());
+  EXPECT_FALSE(queued_observer->called());
+
+  observer->CompleteResultDelivery();
+  EXPECT_TRUE(WaitUntil([&] { return queued_observer->called(); },
+                        {.timeout = TimeDelta::Millis(kWaitTimeout)}));
 }
 
 TEST_P(PeerConnectionSignalingTest,

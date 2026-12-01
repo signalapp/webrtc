@@ -17,6 +17,7 @@
 #include <atomic>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -75,6 +76,7 @@
 #include "test/run_loop.h"
 
 using ::testing::_;
+using ::testing::ElementsAre;
 using ::testing::Return;
 using EncoderInfo = webrtc::VideoEncoder::EncoderInfo;
 using FramerateFractions =
@@ -228,6 +230,9 @@ class MockVideoEncoderFactory : public VideoEncoderFactory {
   void set_supports_simulcast(bool supports_simulcast) {
     supports_simulcast_ = supports_simulcast;
   }
+  void set_max_pixels_per_frame(std::optional<size_t> max_pixels_per_frame) {
+    max_pixels_per_frame_ = max_pixels_per_frame;
+  }
   void set_resolution_bitrate_limits(
       std::vector<VideoEncoder::ResolutionBitrateLimits> limits) {
     resolution_bitrate_limits_ = limits;
@@ -255,6 +260,7 @@ class MockVideoEncoderFactory : public VideoEncoderFactory {
   // Keep number of entries in sync with `kMaxSimulcastStreams`.
   std::vector<uint32_t> requested_resolution_alignments_ = {1, 1, 1};
   bool supports_simulcast_ = false;
+  std::optional<size_t> max_pixels_per_frame_;
   std::vector<VideoEncoder::ResolutionBitrateLimits> resolution_bitrate_limits_;
   std::unique_ptr<TaskQueueBase, TaskQueueDeleter> async_encoder_queue_;
 };
@@ -303,6 +309,13 @@ class MockVideoEncoder : public VideoEncoder {
     last_set_rates_ = parameters;
   }
 
+  MOCK_METHOD(
+      void,
+      SetComplexity,
+      (std::span<const VideoCodecComplexity> complexity_by_spatial_layer,
+       ComplexityControlMode complexity_control_mode),
+      (override));
+
   EncoderInfo GetEncoderInfo() const override {
     EncoderInfo info;
     info.supports_native_handle = supports_native_handle_;
@@ -311,12 +324,14 @@ class MockVideoEncoder : public VideoEncoder {
     info.requested_resolution_alignment = requested_resolution_alignment_;
     info.apply_alignment_to_all_simulcast_layers =
         apply_alignment_to_all_simulcast_layers_;
+    info.max_pixels_per_frame = max_pixels_per_frame_;
     info.has_trusted_rate_controller = has_trusted_rate_controller_;
     info.is_hardware_accelerated = is_hardware_accelerated_;
     info.enable_cpu_overuse_detection = enable_cpu_overuse_detection_;
     info.fps_allocation[0] = fps_allocation_;
     info.supports_simulcast = supports_simulcast_;
     info.is_qp_trusted = is_qp_trusted_;
+    info.min_qp = min_qp_;
     info.resolution_bitrate_limits = resolution_bitrate_limits;
     return info;
   }
@@ -390,6 +405,10 @@ class MockVideoEncoder : public VideoEncoder {
     apply_alignment_to_all_simulcast_layers_ = apply;
   }
 
+  void set_max_pixels_per_frame(std::optional<size_t> max_pixels_per_frame) {
+    max_pixels_per_frame_ = max_pixels_per_frame;
+  }
+
   void set_has_trusted_rate_controller(bool trusted) {
     has_trusted_rate_controller_ = trusted;
   }
@@ -420,6 +439,8 @@ class MockVideoEncoder : public VideoEncoder {
     is_qp_trusted_ = is_qp_trusted;
   }
 
+  void set_min_qp(std::optional<int> min_qp) { min_qp_ = min_qp; }
+
   void set_resolution_bitrate_limits(
       std::vector<VideoEncoder::ResolutionBitrateLimits> limits) {
     resolution_bitrate_limits = limits;
@@ -443,6 +464,7 @@ class MockVideoEncoder : public VideoEncoder {
   VideoEncoder::ScalingSettings scaling_settings_;
   uint32_t requested_resolution_alignment_ = 1;
   bool apply_alignment_to_all_simulcast_layers_ = false;
+  std::optional<size_t> max_pixels_per_frame_;
   bool has_trusted_rate_controller_ = false;
   bool is_hardware_accelerated_ = false;
   bool enable_cpu_overuse_detection_ = true;
@@ -452,6 +474,7 @@ class MockVideoEncoder : public VideoEncoder {
   FramerateFractions fps_allocation_;
   bool supports_simulcast_ = false;
   std::optional<bool> is_qp_trusted_;
+  std::optional<int> min_qp_;
   SdpVideoFormat video_format_;
   std::vector<VideoEncoder::ResolutionBitrateLimits> resolution_bitrate_limits;
   bool is_async_ = false;
@@ -483,6 +506,7 @@ std::unique_ptr<VideoEncoder> MockVideoEncoderFactory::Create(
   encoder->set_requested_resolution_alignment(
       requested_resolution_alignments_[encoders_.size()]);
   encoder->set_supports_simulcast(supports_simulcast_);
+  encoder->set_max_pixels_per_frame(max_pixels_per_frame_);
   encoder->set_video_format(format);
   encoder->set_resolution_bitrate_limits(resolution_bitrate_limits_);
   encoders_.push_back(encoder.get());
@@ -2256,6 +2280,88 @@ TEST_F(TestSimulcastEncoderAdapterFake,
       adapter_->GetEncoderInfo().apply_alignment_to_all_simulcast_layers);
 }
 
+TEST_F(TestSimulcastEncoderAdapterFake,
+       NoMaxPixelsPerFrameWhenNoLayerEncoderHasOne) {
+  SimulcastTestFixtureImpl::DefaultSettings(
+      &codec_, static_cast<const int*>(kTestTemporalLayerProfile),
+      kVideoCodecVP8);
+  codec_.numberOfSimulcastStreams = 3;
+  EXPECT_EQ(0, adapter_->InitEncode(&codec_, kSettings));
+  ASSERT_EQ(3u, helper_->factory()->encoders().size());
+
+  EXPECT_FALSE(adapter_->GetEncoderInfo().max_pixels_per_frame.has_value());
+}
+
+TEST_F(TestSimulcastEncoderAdapterFake, ReportsMinimumMaxPixelsPerFrame) {
+  SimulcastTestFixtureImpl::DefaultSettings(
+      &codec_, static_cast<const int*>(kTestTemporalLayerProfile),
+      kVideoCodecVP8);
+  codec_.numberOfSimulcastStreams = 3;
+  EXPECT_EQ(0, adapter_->InitEncode(&codec_, kSettings));
+  ASSERT_EQ(3u, helper_->factory()->encoders().size());
+
+  helper_->factory()->encoders()[0]->set_max_pixels_per_frame(1280 * 720);
+  helper_->factory()->encoders()[2]->set_max_pixels_per_frame(640 * 360);
+  EXPECT_EQ(adapter_->GetEncoderInfo().max_pixels_per_frame, 640u * 360u);
+}
+
+TEST_F(TestSimulcastEncoderAdapterFake,
+       ReportsMaxPixelsPerFrameWhenOnlyLaterLayerEncoderHasOne) {
+  SimulcastTestFixtureImpl::DefaultSettings(
+      &codec_, static_cast<const int*>(kTestTemporalLayerProfile),
+      kVideoCodecVP8);
+  codec_.numberOfSimulcastStreams = 3;
+  EXPECT_EQ(0, adapter_->InitEncode(&codec_, kSettings));
+  ASSERT_EQ(3u, helper_->factory()->encoders().size());
+
+  // First layer's encoder has no limit, the next one does.
+  helper_->factory()->encoders()[1]->set_max_pixels_per_frame(640 * 360);
+  EXPECT_EQ(adapter_->GetEncoderInfo().max_pixels_per_frame, 640u * 360u);
+}
+
+TEST_F(TestSimulcastEncoderAdapterFake,
+       PassesThroughMaxPixelsPerFrameInSinglecast) {
+  SimulcastTestFixtureImpl::DefaultSettings(
+      &codec_, static_cast<const int*>(kTestTemporalLayerProfile),
+      kVideoCodecVP8);
+  codec_.numberOfSimulcastStreams = 1;
+  EXPECT_EQ(0, adapter_->InitEncode(&codec_, kSettings));
+  ASSERT_EQ(1u, helper_->factory()->encoders().size());
+
+  EXPECT_FALSE(adapter_->GetEncoderInfo().max_pixels_per_frame.has_value());
+  helper_->factory()->encoders()[0]->set_max_pixels_per_frame(640 * 360);
+  EXPECT_EQ(adapter_->GetEncoderInfo().max_pixels_per_frame, 640u * 360u);
+}
+
+TEST_F(TestSimulcastEncoderAdapterFake,
+       MaxPixelsPerFrameSameBeforeAndAfterInitEncode) {
+  SimulcastTestFixtureImpl::DefaultSettings(
+      &codec_, static_cast<const int*>(kTestTemporalLayerProfile),
+      kVideoCodecVP8);
+  codec_.numberOfSimulcastStreams = 3;
+  helper_->factory()->set_max_pixels_per_frame(640 * 360);
+
+  EXPECT_EQ(adapter_->GetEncoderInfo().max_pixels_per_frame, 640u * 360u);
+  EXPECT_EQ(0, adapter_->InitEncode(&codec_, kSettings));
+  EXPECT_EQ(adapter_->GetEncoderInfo().max_pixels_per_frame, 640u * 360u);
+}
+
+TEST_F(TestSimulcastEncoderAdapterFake,
+       MaxPixelsPerFrameSameBeforeAndAfterInitEncodeWithFallbackFactory) {
+  use_fallback_factory_ = true;
+  SetUp();
+  SimulcastTestFixtureImpl::DefaultSettings(
+      &codec_, static_cast<const int*>(kTestTemporalLayerProfile),
+      kVideoCodecVP8);
+  codec_.numberOfSimulcastStreams = 3;
+  // Capped primary, unlimited fallback: the wrapper around them is unlimited.
+  helper_->factory()->set_max_pixels_per_frame(640 * 360);
+
+  EXPECT_FALSE(adapter_->GetEncoderInfo().max_pixels_per_frame.has_value());
+  EXPECT_EQ(0, adapter_->InitEncode(&codec_, kSettings));
+  EXPECT_FALSE(adapter_->GetEncoderInfo().max_pixels_per_frame.has_value());
+}
+
 TEST_F(
     TestSimulcastEncoderAdapterFake,
     EncoderInfoFromFieldTrialDoesNotOverrideExistingBitrateLimitsInSinglecast) {
@@ -2351,6 +2457,50 @@ TEST_F(TestSimulcastEncoderAdapterFake, ReportsIsQpTrusted) {
   helper_->factory()->encoders()[2]->set_is_qp_trusted(false);
   EXPECT_EQ(0, adapter_->InitEncode(&codec_, kSettings));
   EXPECT_FALSE(adapter_->GetEncoderInfo().is_qp_trusted.value_or(true));
+}
+
+TEST_F(TestSimulcastEncoderAdapterFake, ReportsMinQpWhenAllEncodersAgree) {
+  SimulcastTestFixtureImpl::DefaultSettings(
+      &codec_, static_cast<const int*>(kTestTemporalLayerProfile),
+      kVideoCodecVP8);
+  codec_.numberOfSimulcastStreams = 3;
+  EXPECT_EQ(0, adapter_->InitEncode(&codec_, kSettings));
+  ASSERT_EQ(3u, helper_->factory()->encoders().size());
+
+  for (MockVideoEncoder* encoder : helper_->factory()->encoders()) {
+    encoder->set_min_qp(12);
+  }
+  EXPECT_EQ(adapter_->GetEncoderInfo().min_qp, 12);
+}
+
+TEST_F(TestSimulcastEncoderAdapterFake,
+       DoesNotReportMinQpWhenEncodersDisagree) {
+  SimulcastTestFixtureImpl::DefaultSettings(
+      &codec_, static_cast<const int*>(kTestTemporalLayerProfile),
+      kVideoCodecVP8);
+  codec_.numberOfSimulcastStreams = 3;
+  EXPECT_EQ(0, adapter_->InitEncode(&codec_, kSettings));
+  ASSERT_EQ(3u, helper_->factory()->encoders().size());
+
+  helper_->factory()->encoders()[0]->set_min_qp(12);
+  helper_->factory()->encoders()[1]->set_min_qp(12);
+  helper_->factory()->encoders()[2]->set_min_qp(15);
+  EXPECT_EQ(adapter_->GetEncoderInfo().min_qp, std::nullopt);
+}
+
+TEST_F(TestSimulcastEncoderAdapterFake,
+       DoesNotReportMinQpWhenOneEncoderDoesNotReportIt) {
+  SimulcastTestFixtureImpl::DefaultSettings(
+      &codec_, static_cast<const int*>(kTestTemporalLayerProfile),
+      kVideoCodecVP8);
+  codec_.numberOfSimulcastStreams = 3;
+  EXPECT_EQ(0, adapter_->InitEncode(&codec_, kSettings));
+  ASSERT_EQ(3u, helper_->factory()->encoders().size());
+
+  helper_->factory()->encoders()[0]->set_min_qp(12);
+  helper_->factory()->encoders()[1]->set_min_qp(12);
+  helper_->factory()->encoders()[2]->set_min_qp(std::nullopt);
+  EXPECT_EQ(adapter_->GetEncoderInfo().min_qp, std::nullopt);
 }
 
 TEST_F(TestSimulcastEncoderAdapterFake, ReportsFpsAllocation) {
@@ -3099,6 +3249,85 @@ TEST_F(TestSimulcastEncoderAdapterFake,
   // Release, which will indirectly call Release on the encoders, flushing
   // their queues.
   EXPECT_EQ(0, adapter_->Release());
+}
+
+TEST_F(TestSimulcastEncoderAdapterFake, SetComplexityForwardsPerStream) {
+  SimulcastTestFixtureImpl::DefaultSettings(
+      &codec_, static_cast<const int*>(kTestTemporalLayerProfile),
+      kVideoCodecVP8);
+  codec_.numberOfSimulcastStreams = 3;
+  codec_.startBitrate = 3000;
+  EXPECT_EQ(0, adapter_->InitEncode(&codec_, kSettings));
+
+  const std::vector<MockVideoEncoder*>& encoders =
+      helper_->factory()->encoders();
+  ASSERT_EQ(3u, encoders.size());
+
+  const VideoCodecComplexity complexities[] = {
+      VideoCodecComplexity::kComplexityLow,
+      VideoCodecComplexity::kComplexityNormal,
+      VideoCodecComplexity::kComplexityHigh,
+      VideoCodecComplexity::kComplexityMax,  // Out of bounds, ignored.
+  };
+
+  EXPECT_CALL(*encoders[0],
+              SetComplexity(ElementsAre(VideoCodecComplexity::kComplexityLow),
+                            VideoEncoder::ComplexityControlMode::kVariable));
+  EXPECT_CALL(
+      *encoders[1],
+      SetComplexity(ElementsAre(VideoCodecComplexity::kComplexityNormal),
+                    VideoEncoder::ComplexityControlMode::kVariable));
+  EXPECT_CALL(*encoders[2],
+              SetComplexity(ElementsAre(VideoCodecComplexity::kComplexityHigh),
+                            VideoEncoder::ComplexityControlMode::kVariable));
+  adapter_->SetComplexity(complexities,
+                          VideoEncoder::ComplexityControlMode::kVariable);
+
+  // Fewer elements than streams: remaining streams use the highest provided
+  // layer's complexity.
+  const VideoCodecComplexity short_complexities[] = {
+      VideoCodecComplexity::kComplexityLow,
+      VideoCodecComplexity::kComplexityMax,
+  };
+  EXPECT_CALL(*encoders[0],
+              SetComplexity(ElementsAre(VideoCodecComplexity::kComplexityLow),
+                            VideoEncoder::ComplexityControlMode::kConstant));
+  EXPECT_CALL(*encoders[1],
+              SetComplexity(ElementsAre(VideoCodecComplexity::kComplexityMax),
+                            VideoEncoder::ComplexityControlMode::kConstant));
+  EXPECT_CALL(*encoders[2],
+              SetComplexity(ElementsAre(VideoCodecComplexity::kComplexityMax),
+                            VideoEncoder::ComplexityControlMode::kConstant));
+  adapter_->SetComplexity(short_complexities,
+                          VideoEncoder::ComplexityControlMode::kConstant);
+}
+
+TEST_F(TestSimulcastEncoderAdapterFake,
+       SetComplexityBypassModeForwardsFullSpan) {
+  SimulcastTestFixtureImpl::DefaultSettings(
+      &codec_, static_cast<const int*>(kTestTemporalLayerProfile),
+      kVideoCodecVP8);
+  codec_.numberOfSimulcastStreams = 3;
+  helper_->factory()->set_supports_simulcast(true);
+  EXPECT_EQ(0, adapter_->InitEncode(&codec_, kSettings));
+
+  const std::vector<MockVideoEncoder*>& encoders =
+      helper_->factory()->encoders();
+  ASSERT_EQ(1u, encoders.size());
+
+  const VideoCodecComplexity complexities[] = {
+      VideoCodecComplexity::kComplexityLow,
+      VideoCodecComplexity::kComplexityNormal,
+      VideoCodecComplexity::kComplexityHigh,
+  };
+
+  EXPECT_CALL(*encoders[0],
+              SetComplexity(ElementsAre(VideoCodecComplexity::kComplexityLow,
+                                        VideoCodecComplexity::kComplexityNormal,
+                                        VideoCodecComplexity::kComplexityHigh),
+                            VideoEncoder::ComplexityControlMode::kConstant));
+  adapter_->SetComplexity(complexities,
+                          VideoEncoder::ComplexityControlMode::kConstant);
 }
 
 }  // namespace test

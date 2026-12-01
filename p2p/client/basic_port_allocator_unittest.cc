@@ -78,6 +78,7 @@ namespace webrtc {
 namespace {
 
 using ::testing::Contains;
+using ::testing::ElementsAre;
 using ::testing::Eq;
 using ::testing::IsTrue;
 using ::testing::Not;
@@ -1105,6 +1106,78 @@ TEST_F(BasicPortAllocatorTest, TestGetAllPortsWithMinimumStepDelay) {
       HasCandidate(candidates_, IceCandidateType::kSrflx, "udp", kClientAddr));
   EXPECT_TRUE(
       HasCandidate(candidates_, IceCandidateType::kHost, "tcp", kClientAddr));
+}
+
+TEST_F(BasicPortAllocatorTest,
+       NetworkChangeDuringGatheringDoesNotDuplicateTcp) {
+  ResetWithNoServersOrNat();
+  AddInterface(kClientAddr);
+  ASSERT_TRUE(CreateSession(ICE_CANDIDATE_COMPONENT_RTP));
+  session_->StartGettingPorts();
+  ASSERT_THAT(waiter_.Until([&] { return candidates_.size(); }, Eq(1U)),
+              IsRtcOk());
+  ASSERT_EQ(candidates_.front().protocol(), UDP_PROTOCOL_NAME);
+  ASSERT_FALSE(candidate_allocation_done_);
+
+  network_manager_.NotifyNetworksChanged();
+  network_manager_.NotifyNetworksChanged();
+  ASSERT_TRUE(waiter_.Until([&] { return candidate_allocation_done_; }));
+  EXPECT_EQ(candidates_.size(), 2U);
+  EXPECT_EQ(ports_.size(), 2U);
+  EXPECT_EQ(CountPorts(ports_, IceCandidateType::kHost, PROTO_TCP, kClientAddr),
+            1);
+}
+
+TEST_F(BasicPortAllocatorTest,
+       NetworkChangeBeforeFirstPhaseDoesNotDuplicateUdp) {
+  ResetWithNoServersOrNat();
+  ASSERT_TRUE(CreateSession(ICE_CANDIDATE_COMPONENT_RTP));
+  session_->StartGettingPorts();
+  time_controller_.AdvanceTime(TimeDelta::Millis(1000));
+  candidate_allocation_done_ = false;
+
+  // Both notifications run DoAllocate() before the sequence created by the
+  // first one gets to its UDP phase.
+  AddInterface(kClientAddr);
+  network_manager_.NotifyNetworksChanged();
+  ASSERT_TRUE(waiter_.Until([&] { return candidate_allocation_done_; }));
+  EXPECT_EQ(CountPorts(ports_, IceCandidateType::kHost, PROTO_UDP, kClientAddr),
+            1);
+  EXPECT_EQ(CountPorts(ports_, IceCandidateType::kHost, PROTO_TCP, kClientAddr),
+            1);
+}
+
+TEST_F(BasicPortAllocatorTest, ConcurrentSessionsDoNotDuplicatePorts) {
+  constexpr int kNumSessions = 10;
+  ResetWithNoServersOrNat();
+  AddInterface(kClientAddr);
+
+  // Each session subscribes to the shared network manager, whose
+  // StartUpdating() signals all sessions. Start each one a task after the
+  // previous one so these signals hit the others at every stage of gathering.
+  std::vector<std::unique_ptr<PortAllocatorSession>> sessions;
+  absl::AnyInvocable<void()> start_next = [&] {
+    sessions.push_back(CreateSession("session", ICE_CANDIDATE_COMPONENT_RTP));
+    sessions.back()->StartGettingPorts();
+    if (sessions.size() < kNumSessions) {
+      thread_->PostTask([&] { start_next(); });
+    }
+  };
+  start_next();
+  ASSERT_TRUE(waiter_.Until([&] {
+    return sessions.size() == kNumSessions &&
+           absl::c_all_of(sessions, [](const auto& session) {
+             return session->CandidatesAllocationDone();
+           });
+  }));
+
+  for (const auto& session : sessions) {
+    std::vector<PortInterface*> ports = session->ReadyPorts();
+    EXPECT_EQ(
+        CountPorts(ports, IceCandidateType::kHost, PROTO_UDP, kClientAddr), 1);
+    EXPECT_EQ(
+        CountPorts(ports, IceCandidateType::kHost, PROTO_TCP, kClientAddr), 1);
+  }
 }
 
 // Test that when the same network interface is brought down and up, the
@@ -2516,6 +2589,7 @@ TEST_F(BasicPortAllocatorTest, TestDoNotUseTurnServerAsStunSever) {
   EXPECT_EQ(1U, port_config.StunServers().size());
 }
 
+// RingRTC change to test ICE forking
 TEST_F(BasicPortAllocatorTest, TestCreateIceGathererForForking) {
   allocator_->set_flags(1);
   allocator_->SetPortRange(2, 3);
@@ -2547,6 +2621,19 @@ TEST_F(BasicPortAllocatorTest, TestCreateIceGathererForForking) {
   EXPECT_EQ(allocator_->turn_servers(), forked->turn_servers());
   EXPECT_EQ(allocator_->turn_port_prune_policy(), forked->turn_port_prune_policy());
   EXPECT_EQ(allocator_->stun_candidate_keepalive_interval(), forked->stun_candidate_keepalive_interval());
+}
+
+// Test that a TURN server is used as a STUN server at the address of its UDP
+// port, even when that is not the first port of the server.
+TEST_F(BasicPortAllocatorTest, TestUseTurnServerUdpPortAsStunServer) {
+  PortConfiguration port_config(ServerAddresses(), /*username=*/"",
+                                /*password=*/"");
+  RelayServerConfig turn_server;
+  turn_server.ports.push_back(ProtocolAddress(kTurnTcpIntAddr, PROTO_TCP));
+  turn_server.ports.push_back(ProtocolAddress(kTurnUdpIntAddr, PROTO_UDP));
+  port_config.AddRelay(turn_server);
+
+  EXPECT_THAT(port_config.StunServers(), ElementsAre(kTurnUdpIntAddr));
 }
 
 // Test that candidates from different servers get assigned a unique local

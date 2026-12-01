@@ -56,6 +56,7 @@
 #include "pc/test/fake_audio_capture_module.h"
 #include "pc/test/integration_test_helpers.h"
 #include "pc/test/mock_peer_connection_observers.h"
+#include "rtc_base/ssl_stream_adapter.h"
 #include "rtc_base/thread.h"
 #include "system_wrappers/include/metrics.h"
 #include "test/create_test_field_trials.h"
@@ -73,6 +74,7 @@ namespace webrtc {
 
 using ::testing::ElementsAre;
 using ::testing::Eq;
+using ::testing::IsEmpty;
 using ::testing::IsTrue;
 using ::testing::NotNull;
 using ::testing::Optional;
@@ -111,7 +113,6 @@ class SdpOfferAnswerTest : public ::testing::Test {
       // signaling thread, so that thread handling can be tested.
       : signaling_thread_(CreateAndStartThread()),
         pc_factory_(CreatePeerConnectionFactory(
-            nullptr,
             nullptr,
             signaling_thread_.get(),
             FakeAudioCaptureModule::Create(),
@@ -752,22 +753,38 @@ TEST_F(SdpOfferAnswerTest, AlwaysNegotiateDataChannelsNegotiationNeeded) {
       caller->observer()->latest_negotiation_needed_event()));
 }
 
-TEST_F(SdpOfferAnswerTest, AlwaysNegotiateDataChannelsSetConfiguration) {
+TEST_F(SdpOfferAnswerTest, AlwaysNegotiateDataChannelsCanNotBeEnabledLater) {
   RTCConfiguration config;
   config.always_negotiate_data_channels = false;
   auto caller = CreatePeerConnection(config, /*field_trials=*/"");
 
   RTCConfiguration pc_config = caller->pc()->GetConfiguration();
   pc_config.always_negotiate_data_channels = true;
-  EXPECT_TRUE(caller->pc()->SetConfiguration(pc_config).ok());
+  EXPECT_EQ(caller->pc()->SetConfiguration(pc_config).type(),
+            RTCErrorType::INVALID_MODIFICATION);
 
-  // No data channels are created.
+  // No data channels are created and none are negotiated.
+  auto offer = caller->CreateOffer();
+  ASSERT_THAT(offer, NotNull());
+  EXPECT_THAT(offer->description()->contents(), IsEmpty());
+}
+
+TEST_F(SdpOfferAnswerTest, AlwaysNegotiateDataChannelsCanNotBeDisabledLater) {
+  RTCConfiguration config;
+  config.always_negotiate_data_channels = true;
+  auto caller = CreatePeerConnection(config, /*field_trials=*/"");
+
+  RTCConfiguration pc_config = caller->pc()->GetConfiguration();
+  pc_config.always_negotiate_data_channels = false;
+  EXPECT_EQ(caller->pc()->SetConfiguration(pc_config).type(),
+            RTCErrorType::INVALID_MODIFICATION);
+
+  // No data channels are created but one is negotiated.
   auto offer = caller->CreateOffer();
   ASSERT_THAT(offer, NotNull());
 
   auto& contents = offer->description()->contents();
   ASSERT_THAT(contents, SizeIs(1));
-  // SCTP is negotiated.
   EXPECT_EQ(MediaProtocolType::kSctp, contents[0].type);
 }
 #endif  // WEBRTC_HAVE_SCTP
@@ -2114,6 +2131,22 @@ TEST_F(SdpOfferAnswerTest,
   EXPECT_FALSE(callee_transceiver->receptive());
   EXPECT_TRUE(callee->SetRemoteDescription(caller->CreateRollback()));
   EXPECT_TRUE(callee_transceiver->receptive());
+}
+
+TEST_F(SdpOfferAnswerTest, IceOptionsDtlsInStun) {
+  if (!SSLStreamAdapter::IsBoringSsl()) {
+    GTEST_SKIP() << "DTLS-in-STUN requires BoringSSL.";
+  }
+  auto pc1 = CreatePeerConnection("WebRTC-IceHandshakeDtls/Enabled/");
+  pc1->AddAudioTrack("audio_track", {});
+
+  auto offer = pc1->CreateOfferAndSetAsLocal();
+  ASSERT_NE(offer, nullptr);
+
+  const auto& transport_infos = offer->description()->transport_infos();
+  ASSERT_THAT(transport_infos, SizeIs(1));
+  const auto& transport_description = transport_infos[0].description;
+  EXPECT_TRUE(transport_description.HasOption("sped"));
 }
 
 #ifdef WEBRTC_HAVE_SCTP

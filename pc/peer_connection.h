@@ -247,6 +247,10 @@ class PeerConnection : public PeerConnectionInternal,
   bool AddIceCandidate(const IceCandidate* candidate) override;
   void AddIceCandidate(std::unique_ptr<IceCandidate> candidate,
                        std::function<void(RTCError)> callback) override;
+  void AddIceCandidate(
+      std::unique_ptr<IceCandidate> candidate,
+      absl::AnyInvocable<void(RTCError, absl::AnyInvocable<void() &&>) &&>
+          callback) override;
   bool RemoveIceCandidate(const IceCandidate* candidate) override;
 
   // RingRTC change to support ICE forking
@@ -513,6 +517,7 @@ class PeerConnection : public PeerConnectionInternal,
     RTC_DCHECK_RUN_ON(signaling_thread());
     sdp_handler_->DisableSdpMungingChecksForTesting();
   }
+  bool CanAttemptDtlsStunPiggybacking() const override;
 
   scoped_refptr<IceGathererInterface> shared_ice_gatherer() override {
       return shared_ice_gatherer_;
@@ -678,8 +683,6 @@ class PeerConnection : public PeerConnectionInternal,
 
   absl::AnyInvocable<void(const RtpPacketReceived& parsed_packet) const>
   InitializeUnDemuxablePacketHandler();
-
-  bool CanAttemptDtlsStunPiggybacking();
 
   // Runs a task on the signaling thread. If the current thread is the signaling
   // thread, the task will run immediately. Otherwise it will be posted to the

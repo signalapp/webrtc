@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -166,6 +167,9 @@ class RTC_EXPORT VideoEncoder {
 
     EncoderInfo();
     EncoderInfo(const EncoderInfo&);
+    EncoderInfo(EncoderInfo&&);
+    EncoderInfo& operator=(const EncoderInfo&);
+    EncoderInfo& operator=(EncoderInfo&&);
 
     ~EncoderInfo();
 
@@ -193,6 +197,11 @@ class RTC_EXPORT VideoEncoder {
     // Warning: large values of scale_resolution_down_by could be changed
     // considerably, especially if `requested_resolution_alignment` is large.
     bool apply_alignment_to_all_simulcast_layers;
+
+    // The largest frame size, in pixels, the encoder is able to encode. If
+    // set, InitEncode with a larger resolution, or Encode with a larger frame,
+    // may fail. Unset means no known limit.
+    std::optional<size_t> max_pixels_per_frame;
 
     // If true, encoder supports working with a native handle (e.g. texture
     // handle for hw codecs) rather than requiring a raw I420 buffer.
@@ -360,6 +369,11 @@ class RTC_EXPORT VideoEncoder {
     std::optional<int> encoder_thread_limit;
   };
 
+  enum class ComplexityControlMode {
+    kConstant,  // Fixed speed setting, intended for testing purposes.
+    kVariable   // Variable speed based on e.g. quality and encode duration.
+  };
+
   static VideoCodecVP8 GetDefaultVp8Settings();
   static VideoCodecVP9 GetDefaultVp9Settings();
   static VideoCodecH264 GetDefaultH264Settings();
@@ -391,7 +405,7 @@ class RTC_EXPORT VideoEncoder {
   // TODO(bugs.webrtc.org/10720): After updating downstream projects and posting
   // an announcement to discuss-webrtc, remove the three-parameters variant
   // and make the two-parameters variant pure-virtual.
-  /* ABSL_DEPRECATED("bugs.webrtc.org/10720") */ virtual int32_t InitEncode(
+  /* [[deprecated("bugs.webrtc.org/10720")]] */ virtual int32_t InitEncode(
       const VideoCodec* codec_settings,
       int32_t number_of_cores,
       size_t max_payload_size);
@@ -430,6 +444,27 @@ class RTC_EXPORT VideoEncoder {
   // instantaneous (i.e. not moving averages) and should apply from now until
   // the next call to SetRates().
   virtual void SetRates(const RateControlParameters& parameters) = 0;
+
+  // Sets the desired encoding complexity per spatial or simulcast layer, on a
+  // best-effort basis. The order index into this vector is the same as for
+  // `VideoCodec::simulcastStream` and `VideoCodec::spatialLayers`, depending on
+  // which type is used. Values outside the configured layer count are ignored.
+  // If fewer elements are provided than the number of configured layers,
+  // remaining layers are assigned the value of the highest layer in
+  // `complexity_by_spatial_layer`, or `kComplexityNormal` if the span is empty.
+  // Note that `InitEncode()` (re)sets the default complexity, using a variety
+  // of heuristics. When called, this method overrides those settings. If a
+  // fixed complexity is specified, it is unconditionally set (regardless of
+  // e.g. the resolution used, etc). If a variable complexity is specified, the
+  // complexity given is treated as target - but a lower complexity may be
+  // used if e.g. the quality is already high (avoiding spending CPU cycles for
+  // imperceptible quality gains) or if the encode time is too high relative to
+  // the target frame rate.
+  virtual void SetComplexity(
+      std::span<const VideoCodecComplexity> complexity_by_spatial_layer,
+      ComplexityControlMode complexity_control_mode) {
+    // Default implementation does nothing.
+  }
 
   // Inform the encoder when the packet loss rate changes.
   //

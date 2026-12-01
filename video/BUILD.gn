@@ -166,6 +166,7 @@ rtc_library("video") {
     "../rtc_base:rtp_to_ntp_estimator",
     "../rtc_base:safe_conversions",
     "../rtc_base:sample_counter",
+    "../rtc_base:sequence_number_util",
     "../rtc_base:stringutils",
     "../rtc_base:timeutils",
     "../rtc_base/experiments:alr_experiment",
@@ -277,7 +278,6 @@ rtc_library("frame_cadence_adapter") {
     "../rtc_base/task_utils:repeating_task",
     "../system_wrappers",
     "//third_party/abseil-cpp/absl/algorithm:container",
-    "//third_party/abseil-cpp/absl/base:core_headers",
     "//third_party/abseil-cpp/absl/cleanup",
   ]
 }
@@ -309,7 +309,6 @@ rtc_library("video_stream_buffer_controller") {
     "../rtc_base:macromagic",
     "../rtc_base/system:no_unique_address",
     "../system_wrappers",
-    "//third_party/abseil-cpp/absl/base:core_headers",
     "//third_party/abseil-cpp/absl/container:inlined_vector",
     "//third_party/abseil-cpp/absl/functional:bind_front",
   ]
@@ -455,8 +454,8 @@ rtc_library("video_stream_encoder_impl") {
     "../api/video:video_rtp_headers",
     "../api/video:video_stream_encoder",
     "../api/video/corruption_detection:frame_instrumentation_data",
+    "../api/video/corruption_detection:frame_instrumentation_generator",
     "../api/video/corruption_detection:frame_instrumentation_generator_factory",
-    "../api/video/corruption_detection:frame_instrumentation_generator_header",
     "../api/video_codecs:scalability_mode",
     "../api/video_codecs:video_codecs_api",
     "../call/adaptation:resource_adaptation",
@@ -568,6 +567,7 @@ if (rtc_include_tests) {
         "../api/units:timestamp",
         "../api/video:builtin_video_bitrate_allocator_factory",
         "../api/video:encoded_image",
+        "../api/video:resolution",
         "../api/video:video_bitrate_allocation",
         "../api/video:video_bitrate_allocator_factory",
         "../api/video:video_codec_constants",
@@ -618,6 +618,7 @@ if (rtc_include_tests) {
         "../test:test_support_test_artifacts",
         "../test:video_frame_writer",
         "../test:video_test_constants",
+        "../test:video_test_support",
         "../test:y4m_frame_generator",
         "../test/network:simulated_network",
         "config:encoder_config",
@@ -639,9 +640,7 @@ if (rtc_include_tests) {
       }
     }
 
-    rtc_library("video_full_stack_tests") {
-      testonly = true
-
+    rtc_cc_test("full_stack_tests") {
       sources = [ "full_stack_tests.cc" ]
       deps = [
         ":video_quality_test",
@@ -657,11 +656,13 @@ if (rtc_include_tests) {
         "config:encoder_config",
         "//third_party/abseil-cpp/absl/flags:flag",
       ]
+      data_deps = [ "../resources:webrtc_perf_tests_data" ]
+      if (is_ios) {
+        deps += [ "../resources:webrtc_perf_tests_bundle_data" ]
+      }
     }
 
-    rtc_library("video_pc_full_stack_tests") {
-      testonly = true
-
+    rtc_cc_test("pc_full_stack_tests") {
       sources = [ "pc_full_stack_tests.cc" ]
       deps = [
         "../api:create_network_emulation_manager",
@@ -689,6 +690,10 @@ if (rtc_include_tests) {
         "../test:test_support",
         "../test/pc/e2e:network_quality_metrics_reporter",
       ]
+      data_deps = [ "../resources:webrtc_perf_tests_data" ]
+      if (is_ios) {
+        deps += [ "../resources:webrtc_perf_tests_bundle_data" ]
+      }
     }
 
     rtc_library("video_loopback_lib") {
@@ -703,11 +708,13 @@ if (rtc_include_tests) {
         "../api:video_quality_test_fixture_api",
         "../api/transport:bitrate_settings",
         "../api/units:data_rate",
+        "../api/units:time_delta",
         "../api/video_codecs:scalability_mode",
         "../api/video_codecs:video_codecs_api",
         "../modules/video_coding/svc:scalability_mode_util",
         "../rtc_base:checks",
         "../rtc_base:logging",
+        "../rtc_base:stringutils",
         "../test:run_test",
         "../test:run_test_interface",
         "../test:test_support",
@@ -992,8 +999,11 @@ if (rtc_include_tests) {
       "../api:rtp_parameters",
       "../api/environment",
       "../api/test/video:function_video_factory",
+      "../api/transport:bitrate_settings",
+      "../api/units:timestamp",
       "../api/video:video_frame",
       "../api/video:video_rtp_headers",
+      "../api/video_codecs:scalability_mode",
       "../api/video_codecs:video_codecs_api",
       "../call:video_receive_stream_api",
       "../call:video_send_stream_api",
@@ -1002,10 +1012,14 @@ if (rtc_include_tests) {
       "../modules/video_coding:webrtc_h264",
       "../modules/video_coding:webrtc_vp8",
       "../modules/video_coding:webrtc_vp9",
+      "../modules/video_coding/codecs/av1:dav1d_decoder",
+      "../modules/video_coding/codecs/av1:libaom_av1_encoder",
+      "../modules/video_coding/svc:scalability_mode_util",
       "../test:frame_generator_capturer",
       "../test:test_common",
       "../test:test_support",
       "../test:video_test_constants",
+      "../test/time_controller",
       "config:encoder_config",
       "//call",
       "//call:call_interfaces",
@@ -1392,7 +1406,6 @@ if (rtc_include_tests) {
     sources = [ "end_to_end_tests/transport_feedback_tests.cc" ]
     deps = [
       ":multi_stream_tester",
-      ":multi_stream_tests",
       "../api:rtp_header_extension_id",
       "../api:rtp_parameters",
       "../api:simulated_network_api",
@@ -1479,6 +1492,18 @@ if (rtc_include_tests) {
     ]
   }
 
+  rtc_cc_test("frame_dumping_encoder_unittest") {
+    sources = [ "frame_dumping_encoder_unittest.cc" ]
+    deps = [
+      ":frame_dumping_encoder",
+      "../api:mock_video_encoder",
+      "../api/environment",
+      "../api/video_codecs:video_codecs_api",
+      "../test:create_test_environment",
+      "../test:test_support",
+    ]
+  }
+
   rtc_cc_test("frame_encode_metadata_writer_unittest") {
     sources = [ "frame_encode_metadata_writer_unittest.cc" ]
     deps = [
@@ -1522,6 +1547,7 @@ if (rtc_include_tests) {
       "../rtc_base:macromagic",
       "../rtc_base:mod_ops",
       "../rtc_base:rtc_numerics",
+      "../rtc_base:sequence_number_util",
       "../rtc_base:task_queue_for_test",
       "../rtc_base/synchronization:mutex",
       "../test:test_common",
@@ -1716,6 +1742,7 @@ if (rtc_include_tests) {
       ":video",
       ":video_stream_encoder_interface",
       "../api:field_trials",
+      "../api/environment",
       "../api/units:data_rate",
       "../api/units:time_delta",
       "../api/units:timestamp",
@@ -1732,7 +1759,7 @@ if (rtc_include_tests) {
       "../modules/video_coding:video_codec_interface",
       "../system_wrappers",
       "../system_wrappers:metrics",
-      "../test:create_test_field_trials",
+      "../test:create_test_environment",
       "../test:test_support",
       "config:encoder_config",
       "//call",
@@ -1818,10 +1845,13 @@ if (rtc_include_tests) {
       "../common_video/test:utilities",
       "../media:rtc_media_tests_utils",
       "../modules/pacing",
+      "../modules/rtp_rtcp",
       "../modules/rtp_rtcp:rtp_rtcp_format",
+      "../modules/video_coding:codec_globals_headers",
       "../modules/video_coding:nack_requester",
       "../rtc_base:logging",
       "../system_wrappers",
+      "../system_wrappers:metrics",
       "../test:create_test_environment",
       "../test:create_test_field_trials",
       "../test:fake_encoded_frame",
@@ -1861,6 +1891,7 @@ if (rtc_include_tests) {
       "../api:field_trials_view",
       "../api:rtp_header_extension_id",
       "../api:rtp_parameters",
+      "../api/environment",
       "../api/environment:environment_factory",
       "../api/rtc_event_log",
       "../api/task_queue",
@@ -1890,6 +1921,7 @@ if (rtc_include_tests) {
       "config:encoder_config",
       "//call",
       "//call:call_interfaces",
+      "//test:create_test_environment",
       "//third_party/abseil-cpp/absl/strings:string_view",
     ]
   }
@@ -2197,6 +2229,7 @@ if (rtc_include_tests) {
       ":fec_tests",
       ":frame_cadence_adapter_unittest",
       ":frame_decode_timing_unittest",
+      ":frame_dumping_encoder_unittest",
       ":frame_encode_metadata_writer_unittest",
       ":frame_encryption_tests",
       ":histogram_tests",
@@ -2231,9 +2264,21 @@ if (rtc_include_tests) {
       ":video_source_sink_controller_unittest",
       ":video_stream_buffer_controller_unittest",
       ":video_stream_encoder_unittest",
-      "corruption_detection:corruption_detection_unittests",
-      "corruption_detection/evaluation:corruption_detection_eval_unittests",
-      "config:video_config_tests",
+      "corruption_detection:corruption_classifier_unittest",
+      "corruption_detection:utils_unittest",
+      "corruption_detection:frame_instrumentation_generator_unittest",
+      "corruption_detection:frame_pair_corruption_score_unittest",
+      "corruption_detection:frame_selector_unittest",
+      "corruption_detection:generic_mapping_functions_unittest",
+      "corruption_detection:halton_frame_sampler_unittest",
+      "corruption_detection:halton_sequence_unittest",
+      "corruption_detection:video_frame_sampler_unittest",
+      "corruption_detection/evaluation:corruption_qp_parser_unittest",
+      "corruption_detection/evaluation:corruption_utils_unittest",
+      "corruption_detection/evaluation:test_clip_unittest",
+      "corruption_detection/evaluation:webrtc_picture_pair_provider_unittest",
+      "config:encoder_stream_factory_unittest",
+      "config:simulcast_unittest",
     ]
   }
 }

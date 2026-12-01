@@ -89,8 +89,8 @@ declare_args() {
 
   # Setting this to false will require the API user to pass in their own
   # SSLCertificateVerifier to verify the certificates presented from a
-  # TLS-TURN server. In return disabling this saves around 100kb in the binary.
-  rtc_builtin_ssl_root_certificates = true
+  # TLS-TURN server.
+  rtc_builtin_ssl_root_certificates = !build_with_chromium
 
   # Disable this to avoid building the Opus audio codec.
   rtc_include_opus = true
@@ -302,6 +302,11 @@ declare_args() {
   # Disabled when building with Chromium or Mozilla.
   rtc_include_tests = !build_with_chromium && !build_with_mozilla
 
+  # Set this to false to skip generating standalone <target>_bin executables for
+  # each rtc_cc_test target in addition to linking them into their
+  # rtc_test_suite.
+  rtc_build_cc_test_bins = true
+
   # Set this to false to skip building code that also requires X11 extensions
   # such as Xdamage, Xfixes.
   rtc_use_x11_extensions = rtc_use_x11
@@ -403,6 +408,7 @@ set_defaults("rtc_test") {
 
 set_defaults("rtc_cc_test") {
   configs = rtc_add_configs
+  suppressed_configs = []
 }
 
 set_defaults("rtc_library") {
@@ -549,6 +555,7 @@ template("rtc_test") {
         "//build/android/gtest_apk:native_test_instrumentation_test_runner_java",
         webrtc_root + "sdk/android:native_test_jni_onload",
         webrtc_root + "sdk/android:base_java",
+        webrtc_root + "sdk/android:native_unittests_java",
         webrtc_root + "test:native_test_java",
         webrtc_root + "test:native_test_support",
         "//third_party/jni_zero:jni_zero_java",
@@ -1015,6 +1022,7 @@ template("rtc_shared_library") {
   } else {
     target_type = "shared_library"
   }
+
   target(target_type, target_name) {
     forward_variables_from(invoker,
                            "*",
@@ -1256,6 +1264,7 @@ if (is_mac || is_ios) {
 
     if (is_mac) {
       headers_dir = "Versions/A/Headers"
+
       copy("copy_umbrella_header_$this_target_name") {
         sources = [ umbrella_header_path ]
         outputs = [
@@ -1328,9 +1337,10 @@ if (is_android) {
 #
 # This template generates:
 # 1. A static library containing the test sources.
-# 2. An executable to run the test locally.
-# 3. A verification step to ensure the test is included in at least one
-#    `rtc_test_suite` (when not building with Chromium).
+# 2. Optionally (when `rtc_build_cc_test_bins = true`), an executable to run
+#    the test locally.
+# 3. Metadata to ensure the test is included in at least one `rtc_test_suite`
+#    (when not building with Chromium).
 #
 # Arguments:
 #   sources: List of source files.
@@ -1344,8 +1354,6 @@ template("rtc_cc_test") {
     forward_variables_from(invoker,
                            "*",
                            [
-                             "public_configs",
-                             "suppressed_configs",
                              "deps",
                              "visibility",
                            ])
@@ -1369,21 +1377,24 @@ template("rtc_cc_test") {
     }
   }
 
-  _path_from_webrtc_root = rebase_path(".", webrtc_root)
-  if (_path_from_webrtc_root == ".") {
-    _binary_name = "${target_name}_bin"
-  } else {
-    _binary_name = string_replace(_path_from_webrtc_root, "/", "_") + "_" +
-                   target_name + "_bin"
-  }
-  rtc_test("${target_name}_bin") {
-    testonly = true
+  if (rtc_build_cc_test_bins) {
+    _path_from_webrtc_root = rebase_path(".", webrtc_root)
+    if (_path_from_webrtc_root == ".") {
+      _binary_name = "${target_name}_bin"
+    } else {
+      _binary_name = string_replace(_path_from_webrtc_root, "/", "_") + "_" +
+                     target_name + "_bin"
+    }
 
-    # Output into the target's directory.
-    output_name = _binary_name
-    deps = [ ":${_lib_target_name}" ]
-    if (defined(invoker.data_deps)) {
-      data_deps = invoker.data_deps
+    rtc_test("${target_name}_bin") {
+      testonly = true
+
+      # Output into the target's directory.
+      output_name = _binary_name
+      deps = [ ":${_lib_target_name}" ]
+      if (defined(invoker.data_deps)) {
+        data_deps = invoker.data_deps
+      }
     }
   }
 }
@@ -1473,6 +1484,7 @@ template("rtc_rust_library") {
   assert(
       !defined(invoker.cxx_bindings),
       "cxx_bindings are not allowed in rtc_rust_library. Use rtc_rust_cxx_bridge instead.")
+
   rust_static_library(target_name) {
     forward_variables_from(invoker,
                            "*",
@@ -1501,6 +1513,7 @@ template("rtc_rust_unittest") {
     assert(
         !defined(invoker.crate_name),
         "Custom crate_name is not allowed in WebRTC. Use webrtc::import! instead.")
+
     rust_unit_test(target_name) {
       forward_variables_from(invoker,
                              "*",
@@ -1594,7 +1607,7 @@ template("rtc_rust_cxx_bridge") {
 
 # Defines a suite of Rust unit tests.
 template("rtc_rust_test_suite") {
-  if (can_build_rust_unit_tests) {
+  if (rtc_rust && can_build_rust_unit_tests) {
     rust_unit_tests_group(target_name) {
       forward_variables_from(invoker, "*")
     }

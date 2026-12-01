@@ -75,8 +75,10 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
+#include "absl/functional/any_invocable.h"
 #include "absl/strings/string_view.h"
 #include "api/adaptation/resource.h"
 #include "api/async_dns_resolver.h"
@@ -765,6 +767,11 @@ class RTC_EXPORT PeerConnectionInterface : public RefCountInterface {
     bool voice_activity_detection = true;
     bool ice_restart = false;
 
+    // JSEP allows generating an offer in any non-closed signaling state, but
+    // the WebRTC-PC createOffer() API only allows "stable" and
+    // "have-local-offer". Browser implementations should set this to true.
+    bool restrict_offer_to_stable_or_have_local_offer = false;
+
     // If true, will offer to BUNDLE audio/video/data together. Not to be
     // confused with RTCP mux (multiplexing RTP and RTCP together).
     bool use_rtp_mux = true;
@@ -897,6 +904,7 @@ class RTC_EXPORT PeerConnectionInterface : public RefCountInterface {
   //
   // Common errors:
   // - INTERNAL_ERROR: The configuration does not have Unified Plan enabled.
+  // - INVALID_STATE: The PeerConnection is closed.
 
   // Adds a transceiver with a sender set to transmit the given track. The kind
   // of the transceiver (and sender/receiver) will be derived from the kind of
@@ -1163,6 +1171,24 @@ class RTC_EXPORT PeerConnectionInterface : public RefCountInterface {
   // projects.
   virtual void AddIceCandidate(std::unique_ptr<IceCandidate> candidate,
                                std::function<void(RTCError)> callback) {}
+  // Unlike the callback-only overload above, this overload also passes an
+  // operation-completion callback with the result. An embedding that delivers
+  // the result asynchronously may defer invoking the completion callback until
+  // the result has reached its API consumer. It must be invoked exactly once on
+  // the operation's sequence.
+  virtual void AddIceCandidate(
+      std::unique_ptr<IceCandidate> candidate,
+      absl::AnyInvocable<void(RTCError, absl::AnyInvocable<void() &&>) &&>
+          callback) {
+    auto shared_callback =
+        std::make_shared<decltype(callback)>(std::move(callback));
+    AddIceCandidate(std::move(candidate),
+                    [shared_callback =
+                         std::move(shared_callback)](RTCError result) mutable {
+                      auto callback = std::move(*shared_callback);
+                      std::move(callback)(std::move(result), [] {});
+                    });
+  }
   virtual bool RemoveIceCandidate(const IceCandidate* candidate) = 0;
 
   // RingRTC change to support ICE forking
@@ -1521,6 +1547,8 @@ struct RTC_EXPORT PeerConnectionDependencies final {
 // clear which are mandatory and optional. If possible please allow the peer
 // connection factory to take ownership of the dependency by adding a unique_ptr
 // to this structure.
+// TODO(bugs.webrtc.org/558821261): Remove when downstream projects are updated.
+#define WEBRTC_REMOVED_WORKER_THREAD 1
 struct RTC_EXPORT PeerConnectionFactoryDependencies final {
   PeerConnectionFactoryDependencies();
   // This object is not copyable or assignable.
@@ -1535,8 +1563,10 @@ struct RTC_EXPORT PeerConnectionFactoryDependencies final {
   ~PeerConnectionFactoryDependencies();
 
   // Optional dependencies
+  // The network thread is also used as the worker thread. Support for a
+  // separate worker thread has been removed, see
+  // https://groups.google.com/g/discuss-webrtc/c/Fs_Hd5XNJh0
   Thread* network_thread = nullptr;
-  Thread* worker_thread = nullptr;
   Thread* signaling_thread = nullptr;
   SocketFactory* socket_factory = nullptr;
 

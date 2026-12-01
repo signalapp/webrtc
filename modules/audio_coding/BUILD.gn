@@ -76,6 +76,7 @@ rtc_library("webrtc_cng") {
 
   deps = [
     "../../common_audio:common_audio_c",
+    "../../common_audio:common_audio_cc",
     "../../rtc_base:buffer",
     "../../rtc_base:checks",
     "../../rtc_base:safe_conversions",
@@ -354,6 +355,7 @@ if (rtc_enable_protobuf) {
     deps = [ ":ana_config_proto" ]
     proto_out_dir = "modules/audio_coding/audio_network_adaptor"
   }
+
   proto_library("ana_config_proto") {
     visibility += [ "*" ]
     sources = [ "audio_network_adaptor/config.proto" ]
@@ -775,6 +777,7 @@ if (rtc_include_tests) {
       "../../test:test_support",
     ]
   }
+
   group("audio_coding_tests") {
     visibility += webrtc_default_visibility
     testonly = true
@@ -782,7 +785,6 @@ if (rtc_include_tests) {
       ":acm_receive_test",
       ":acm_send_test",
       ":audio_codec_speed_tests",
-      ":audio_decoder_unittests",
       ":g711_test",
       ":g722_test",
       ":neteq_opus_quality_test",
@@ -793,7 +795,6 @@ if (rtc_include_tests) {
       ":rtp_encode",
       ":rtp_jitter",
       ":rtpcat",
-      ":webrtc_opus_fec_test",
     ]
     if (rtc_enable_protobuf) {
       public_deps +=  # no-presubmit-check TODO(webrtc:8603)
@@ -858,22 +859,11 @@ if (rtc_include_tests) {
       "//third_party/abseil-cpp/absl/strings",
       "//third_party/abseil-cpp/absl/strings:string_view",
     ]
-    data_deps = [ "../../resources:modules_tests_data" ]
+    data_deps = [ "../../resources:audio_coding_unittests_data" ]
     if (is_ios) {
-      deps += [ "../../resources:modules_tests_bundle_data" ]
+      deps += [ "../../resources:audio_coding_unittests_bundle_data" ]
     }
     defines = audio_coding_defines
-  }
-
-  rtc_library("audio_coding_perf_tests") {
-    testonly = true
-    visibility += webrtc_default_visibility
-
-    sources = []
-    deps = [
-      ":neteq_performance_unittest",
-      ":opus_complexity_unittest",
-    ]
   }
 
   rtc_library("acm_receive_test") {
@@ -931,19 +921,7 @@ if (rtc_include_tests) {
     deps += audio_coding_deps
   }
 
-  audio_decoder_unittests_resources =
-      [ "../../resources/audio_coding/testfile32kHz.pcm" ]
-
-  if (is_ios) {
-    bundle_data("audio_decoder_unittests_bundle_data") {
-      testonly = true
-      sources = audio_decoder_unittests_resources
-      outputs = [ "{{bundle_resources_dir}}/{{source_file_part}}" ]
-    }
-  }
-
-  rtc_test("audio_decoder_unittests") {
-    testonly = true
+  rtc_cc_test("audio_decoder_unittest") {
     sources = [ "neteq/audio_decoder_unittest.cc" ]
 
     defines = neteq_defines
@@ -964,13 +942,9 @@ if (rtc_include_tests) {
              "../../test:test_support",
            ] + audio_coding_deps
 
-    data = audio_decoder_unittests_resources
-
-    if (is_android) {
-      deps += [ "//build/android/gtest_apk:native_test_instrumentation_test_runner_java" ]
-    }
+    data_deps = [ "../../resources:audio_coding_unittests_data" ]
     if (is_ios) {
-      deps += [ ":audio_decoder_unittests_bundle_data" ]
+      deps += [ "../../resources:audio_coding_unittests_bundle_data" ]
     }
   }
 
@@ -1126,6 +1100,10 @@ if (rtc_include_tests) {
       "//third_party/abseil-cpp/absl/strings",
       "//third_party/abseil-cpp/absl/strings:string_view",
     ]
+    data_deps = [ "../../resources:audio_coding_unittests_data" ]
+    if (is_ios) {
+      deps += [ "../../resources:audio_coding_unittests_bundle_data" ]
+    }
   }
 
   rtc_executable("rtp_encode") {
@@ -1287,9 +1265,7 @@ if (rtc_include_tests) {
     deps = [ ":g722" ]
   }
 
-  rtc_test("webrtc_opus_fec_test") {
-    testonly = true
-
+  rtc_cc_test("opus_fec_test") {
     sources = [ "codecs/opus/opus_fec_test.cc" ]
 
     deps = [
@@ -1297,8 +1273,11 @@ if (rtc_include_tests) {
       "../../common_audio",
       "../../test:fileutils",
       "../../test:test_support",
-      "//testing/gtest",
     ]
+    data_deps = [ "../../resources:audio_coding_unittests_data" ]
+    if (is_ios) {
+      deps += [ "../../resources:audio_coding_unittests_bundle_data" ]
+    }
   }
 
   rtc_library("audio_coding_unittests_helper") {
@@ -1331,18 +1310,15 @@ if (rtc_include_tests) {
     ]
   }
 
-  rtc_library("audio_coding_unittests") {
-    testonly = true
-    visibility += webrtc_default_visibility
-
-    sources = []
-
-    deps = [
+  rtc_test_suite("audio_coding_unittests") {
+    tests = [
       ":acm_remixing_unittest",
       ":acm_resampler_unittest",
       ":audio_coding_module_unittest",
+      ":audio_coding_modules_tests",
       ":audio_decoder_multi_channel_opus_unittest",
       ":audio_decoder_opus_unittest",
+      ":audio_decoder_unittest",
       ":audio_encoder_cng_unittest",
       ":audio_encoder_copy_red_unittest",
       ":audio_encoder_multi_channel_opus_unittest",
@@ -1384,6 +1360,7 @@ if (rtc_include_tests) {
       ":neteq_unittest",
       ":normal_unittest",
       ":opus_bandwidth_unittest",
+      ":opus_fec_test",
       ":opus_unittest",
       ":packet_arrival_history_unittest",
       ":packet_buffer_unittest",
@@ -1396,8 +1373,10 @@ if (rtc_include_tests) {
       ":time_stretch_unittest",
       ":timestamp_scaler_unittest",
       ":underrun_optimizer_unittest",
-      "codecs/opus/test",
-      "codecs/opus/test:test_unittest",
+      "../../api/neteq:tick_timer_unittest",
+      "codecs/opus/test:audio_ring_buffer_unittest",
+      "codecs/opus/test:blocker_unittest",
+      "codecs/opus/test:lapped_transform_unittest",
     ]
   }
 }
@@ -1421,8 +1400,7 @@ rtc_source_set("audio_encoder_interface") {
 }
 
 if (rtc_include_tests) {
-  rtc_library("acm_remixing_unittest") {
-    testonly = true
+  rtc_cc_test("acm_remixing_unittest") {
     defines = audio_coding_defines
     sources = [ "acm2/acm_remixing_unittest.cc" ]
     deps = [
@@ -1432,8 +1410,7 @@ if (rtc_include_tests) {
     ]
   }
 
-  rtc_library("acm_resampler_unittest") {
-    testonly = true
+  rtc_cc_test("acm_resampler_unittest") {
     defines = audio_coding_defines
     sources = [ "acm2/acm_resampler_unittest.cc" ]
     deps = [
@@ -1443,8 +1420,7 @@ if (rtc_include_tests) {
     ]
   }
 
-  rtc_library("audio_coding_module_unittest") {
-    testonly = true
+  rtc_cc_test("audio_coding_module_unittest") {
     defines = audio_coding_defines
     sources = [ "acm2/audio_coding_module_unittest.cc" ]
     deps = [
@@ -1484,10 +1460,13 @@ if (rtc_include_tests) {
       "../rtp_rtcp:rtp_rtcp_format",
       "//third_party/abseil-cpp/absl/strings:string_view",
     ]
+    data_deps = [ "../../resources:audio_coding_unittests_data" ]
+    if (is_ios) {
+      deps += [ "../../resources:audio_coding_unittests_bundle_data" ]
+    }
   }
 
-  rtc_library("call_statistics_unittest") {
-    testonly = true
+  rtc_cc_test("call_statistics_unittest") {
     defines = audio_coding_defines
     sources = [ "acm2/call_statistics_unittest.cc" ]
     deps = [
@@ -1498,8 +1477,7 @@ if (rtc_include_tests) {
     ]
   }
 
-  rtc_library("audio_network_adaptor_impl_unittest") {
-    testonly = true
+  rtc_cc_test("audio_network_adaptor_impl_unittest") {
     defines = audio_coding_defines
     sources = [ "audio_network_adaptor/audio_network_adaptor_impl_unittest.cc" ]
     deps = [
@@ -1523,8 +1501,7 @@ if (rtc_include_tests) {
     }
   }
 
-  rtc_library("bitrate_controller_unittest") {
-    testonly = true
+  rtc_cc_test("bitrate_controller_unittest") {
     defines = audio_coding_defines
     sources = [ "audio_network_adaptor/bitrate_controller_unittest.cc" ]
     deps = [
@@ -1535,8 +1512,7 @@ if (rtc_include_tests) {
     ]
   }
 
-  rtc_library("channel_controller_unittest") {
-    testonly = true
+  rtc_cc_test("channel_controller_unittest") {
     defines = audio_coding_defines
     sources = [ "audio_network_adaptor/channel_controller_unittest.cc" ]
     deps = [
@@ -1546,8 +1522,7 @@ if (rtc_include_tests) {
     ]
   }
 
-  rtc_library("controller_manager_unittest") {
-    testonly = true
+  rtc_cc_test("controller_manager_unittest") {
     defines = audio_coding_defines
     sources = [ "audio_network_adaptor/controller_manager_unittest.cc" ]
     deps = [
@@ -1568,8 +1543,7 @@ if (rtc_include_tests) {
     }
   }
 
-  rtc_library("dtx_controller_unittest") {
-    testonly = true
+  rtc_cc_test("dtx_controller_unittest") {
     defines = audio_coding_defines
     sources = [ "audio_network_adaptor/dtx_controller_unittest.cc" ]
     deps = [
@@ -1579,8 +1553,7 @@ if (rtc_include_tests) {
     ]
   }
 
-  rtc_library("event_log_writer_unittest") {
-    testonly = true
+  rtc_cc_test("event_log_writer_unittest") {
     defines = audio_coding_defines
     sources = [ "audio_network_adaptor/event_log_writer_unittest.cc" ]
     deps = [
@@ -1593,8 +1566,7 @@ if (rtc_include_tests) {
     ]
   }
 
-  rtc_library("fec_controller_plr_based_unittest") {
-    testonly = true
+  rtc_cc_test("fec_controller_plr_based_unittest") {
     defines = audio_coding_defines
     sources = [ "audio_network_adaptor/fec_controller_plr_based_unittest.cc" ]
     deps = [
@@ -1607,8 +1579,7 @@ if (rtc_include_tests) {
     ]
   }
 
-  rtc_library("frame_length_controller_unittest") {
-    testonly = true
+  rtc_cc_test("frame_length_controller_unittest") {
     defines = audio_coding_defines
     sources = [ "audio_network_adaptor/frame_length_controller_unittest.cc" ]
     deps = [
@@ -1618,8 +1589,7 @@ if (rtc_include_tests) {
     ]
   }
 
-  rtc_library("frame_length_controller_v2_unittest") {
-    testonly = true
+  rtc_cc_test("frame_length_controller_v2_unittest") {
     defines = audio_coding_defines
     sources = [ "audio_network_adaptor/frame_length_controller_v2_unittest.cc" ]
     deps = [
@@ -1629,8 +1599,7 @@ if (rtc_include_tests) {
     ]
   }
 
-  rtc_library("threshold_curve_unittest") {
-    testonly = true
+  rtc_cc_test("threshold_curve_unittest") {
     defines = audio_coding_defines
     sources = [ "audio_network_adaptor/util/threshold_curve_unittest.cc" ]
     deps = [
@@ -1640,8 +1609,7 @@ if (rtc_include_tests) {
     ]
   }
 
-  rtc_library("builtin_audio_decoder_factory_unittest") {
-    testonly = true
+  rtc_cc_test("builtin_audio_decoder_factory_unittest") {
     defines = audio_coding_defines
     sources = [ "codecs/builtin_audio_decoder_factory_unittest.cc" ]
     deps = [
@@ -1655,8 +1623,7 @@ if (rtc_include_tests) {
     ]
   }
 
-  rtc_library("builtin_audio_encoder_factory_unittest") {
-    testonly = true
+  rtc_cc_test("builtin_audio_encoder_factory_unittest") {
     defines = audio_coding_defines
     sources = [ "codecs/builtin_audio_encoder_factory_unittest.cc" ]
     deps = [
@@ -1671,8 +1638,7 @@ if (rtc_include_tests) {
     ]
   }
 
-  rtc_library("audio_encoder_cng_unittest") {
-    testonly = true
+  rtc_cc_test("audio_encoder_cng_unittest") {
     defines = audio_coding_defines
     sources = [ "codecs/cng/audio_encoder_cng_unittest.cc" ]
     deps = [
@@ -1689,21 +1655,24 @@ if (rtc_include_tests) {
     ]
   }
 
-  rtc_library("cng_unittest") {
-    testonly = true
+  rtc_cc_test("cng_unittest") {
     defines = audio_coding_defines
     sources = [ "codecs/cng/cng_unittest.cc" ]
     deps = [
       ":webrtc_cng",
+      "../../common_audio",
       "../../rtc_base:buffer",
       "../../rtc_base:checks",
       "../../test:fileutils",
       "../../test:test_support",
     ]
+    data_deps = [ "../../resources:audio_coding_unittests_data" ]
+    if (is_ios) {
+      deps += [ "../../resources:audio_coding_unittests_bundle_data" ]
+    }
   }
 
-  rtc_library("legacy_encoded_audio_frame_unittest") {
-    testonly = true
+  rtc_cc_test("legacy_encoded_audio_frame_unittest") {
     defines = audio_coding_defines
     sources = [ "codecs/legacy_encoded_audio_frame_unittest.cc" ]
     deps = [
@@ -1715,8 +1684,7 @@ if (rtc_include_tests) {
     ]
   }
 
-  rtc_library("audio_decoder_multi_channel_opus_unittest") {
-    testonly = true
+  rtc_cc_test("audio_decoder_multi_channel_opus_unittest") {
     defines = audio_coding_defines
     sources = [ "codecs/opus/audio_decoder_multi_channel_opus_unittest.cc" ]
     deps = [
@@ -1727,8 +1695,7 @@ if (rtc_include_tests) {
     ]
   }
 
-  rtc_library("audio_decoder_opus_unittest") {
-    testonly = true
+  rtc_cc_test("audio_decoder_opus_unittest") {
     defines = audio_coding_defines
     sources = [ "codecs/opus/audio_decoder_opus_unittest.cc" ]
     deps = [
@@ -1746,10 +1713,13 @@ if (rtc_include_tests) {
       "../../test:fileutils",
       "../../test:test_support",
     ]
+    data_deps = [ "../../resources:audio_coding_unittests_data" ]
+    if (is_ios) {
+      deps += [ "../../resources:audio_coding_unittests_bundle_data" ]
+    }
   }
 
-  rtc_library("audio_encoder_multi_channel_opus_unittest") {
-    testonly = true
+  rtc_cc_test("audio_encoder_multi_channel_opus_unittest") {
     defines = audio_coding_defines
     sources = [ "codecs/opus/audio_encoder_multi_channel_opus_unittest.cc" ]
     deps = [
@@ -1759,8 +1729,7 @@ if (rtc_include_tests) {
     ]
   }
 
-  rtc_library("audio_encoder_opus_unittest") {
-    testonly = true
+  rtc_cc_test("audio_encoder_opus_unittest") {
     defines = audio_coding_defines
     sources = [ "codecs/opus/audio_encoder_opus_unittest.cc" ]
     deps = [
@@ -1789,10 +1758,13 @@ if (rtc_include_tests) {
       "../../test/time_controller",
       "//third_party/abseil-cpp/absl/strings:string_view",
     ]
+    data_deps = [ "../../resources:audio_coding_unittests_data" ]
+    if (is_ios) {
+      deps += [ "../../resources:audio_coding_unittests_bundle_data" ]
+    }
   }
 
-  rtc_library("opus_bandwidth_unittest") {
-    testonly = true
+  rtc_cc_test("opus_bandwidth_unittest") {
     defines = audio_coding_defines
     sources = [ "codecs/opus/opus_bandwidth_unittest.cc" ]
     deps = [
@@ -1811,10 +1783,13 @@ if (rtc_include_tests) {
       "../../test:test_support",
       "codecs/opus/test",
     ]
+    data_deps = [ "../../resources:audio_coding_unittests_data" ]
+    if (is_ios) {
+      deps += [ "../../resources:audio_coding_unittests_bundle_data" ]
+    }
   }
 
-  rtc_library("opus_unittest") {
-    testonly = true
+  rtc_cc_test("opus_unittest") {
     defines = audio_coding_defines
     sources = [ "codecs/opus/opus_unittest.cc" ]
     deps = [
@@ -1827,10 +1802,13 @@ if (rtc_include_tests) {
       # RingRTC change to use a fork of opus
       "//ringrtc/opus",
     ]
+    data_deps = [ "../../resources:audio_coding_unittests_data" ]
+    if (is_ios) {
+      deps += [ "../../resources:audio_coding_unittests_bundle_data" ]
+    }
   }
 
-  rtc_library("audio_encoder_copy_red_unittest") {
-    testonly = true
+  rtc_cc_test("audio_encoder_copy_red_unittest") {
     defines = audio_coding_defines
     sources = [ "codecs/red/audio_encoder_copy_red_unittest.cc" ]
     deps = [
@@ -1848,8 +1826,7 @@ if (rtc_include_tests) {
     ]
   }
 
-  rtc_library("audio_multi_vector_unittest") {
-    testonly = true
+  rtc_cc_test("audio_multi_vector_unittest") {
     defines = audio_coding_defines
     sources = [ "neteq/audio_multi_vector_unittest.cc" ]
     deps = [
@@ -1860,8 +1837,7 @@ if (rtc_include_tests) {
     ]
   }
 
-  rtc_library("audio_vector_unittest") {
-    testonly = true
+  rtc_cc_test("audio_vector_unittest") {
     defines = audio_coding_defines
     sources = [ "neteq/audio_vector_unittest.cc" ]
     deps = [
@@ -1872,8 +1848,7 @@ if (rtc_include_tests) {
     ]
   }
 
-  rtc_library("background_noise_unittest") {
-    testonly = true
+  rtc_cc_test("background_noise_unittest") {
     defines = audio_coding_defines
     sources = [ "neteq/background_noise_unittest.cc" ]
     deps = [
@@ -1882,8 +1857,7 @@ if (rtc_include_tests) {
     ]
   }
 
-  rtc_library("buffer_level_filter_unittest") {
-    testonly = true
+  rtc_cc_test("buffer_level_filter_unittest") {
     defines = audio_coding_defines
     sources = [ "neteq/buffer_level_filter_unittest.cc" ]
     deps = [
@@ -1893,8 +1867,7 @@ if (rtc_include_tests) {
     ]
   }
 
-  rtc_library("comfort_noise_unittest") {
-    testonly = true
+  rtc_cc_test("comfort_noise_unittest") {
     defines = audio_coding_defines
     sources = [ "neteq/comfort_noise_unittest.cc" ]
     deps = [
@@ -1904,8 +1877,7 @@ if (rtc_include_tests) {
     ]
   }
 
-  rtc_library("decision_logic_unittest") {
-    testonly = true
+  rtc_cc_test("decision_logic_unittest") {
     defines = audio_coding_defines
     sources = [ "neteq/decision_logic_unittest.cc" ]
     deps = [
@@ -1919,8 +1891,7 @@ if (rtc_include_tests) {
     ]
   }
 
-  rtc_library("decoder_database_unittest") {
-    testonly = true
+  rtc_cc_test("decoder_database_unittest") {
     defines = audio_coding_defines
     sources = [ "neteq/decoder_database_unittest.cc" ]
     deps = [
@@ -1936,8 +1907,7 @@ if (rtc_include_tests) {
     ]
   }
 
-  rtc_library("delay_constraints_unittest") {
-    testonly = true
+  rtc_cc_test("delay_constraints_unittest") {
     defines = audio_coding_defines
     sources = [ "neteq/delay_constraints_unittest.cc" ]
     deps = [
@@ -1947,8 +1917,7 @@ if (rtc_include_tests) {
     ]
   }
 
-  rtc_library("delay_manager_unittest") {
-    testonly = true
+  rtc_cc_test("delay_manager_unittest") {
     defines = audio_coding_defines
     sources = [ "neteq/delay_manager_unittest.cc" ]
     deps = [
@@ -1960,8 +1929,7 @@ if (rtc_include_tests) {
     ]
   }
 
-  rtc_library("dsp_helper_unittest") {
-    testonly = true
+  rtc_cc_test("dsp_helper_unittest") {
     defines = audio_coding_defines
     sources = [ "neteq/dsp_helper_unittest.cc" ]
     deps = [
@@ -1970,8 +1938,7 @@ if (rtc_include_tests) {
     ]
   }
 
-  rtc_library("dtmf_buffer_unittest") {
-    testonly = true
+  rtc_cc_test("dtmf_buffer_unittest") {
     defines = audio_coding_defines
     sources = [ "neteq/dtmf_buffer_unittest.cc" ]
     deps = [
@@ -1981,8 +1948,7 @@ if (rtc_include_tests) {
     ]
   }
 
-  rtc_library("dtmf_tone_generator_unittest") {
-    testonly = true
+  rtc_cc_test("dtmf_tone_generator_unittest") {
     defines = audio_coding_defines
     sources = [ "neteq/dtmf_tone_generator_unittest.cc" ]
     deps = [
@@ -1993,8 +1959,7 @@ if (rtc_include_tests) {
     ]
   }
 
-  rtc_library("expand_unittest") {
-    testonly = true
+  rtc_cc_test("expand_unittest") {
     defines = audio_coding_defines
     sources = [ "neteq/expand_unittest.cc" ]
     deps = [
@@ -2005,10 +1970,13 @@ if (rtc_include_tests) {
       "../../test:fileutils",
       "../../test:test_support",
     ]
+    data_deps = [ "../../resources:audio_coding_unittests_data" ]
+    if (is_ios) {
+      deps += [ "../../resources:audio_coding_unittests_bundle_data" ]
+    }
   }
 
-  rtc_library("histogram_unittest") {
-    testonly = true
+  rtc_cc_test("histogram_unittest") {
     defines = audio_coding_defines
     sources = [ "neteq/histogram_unittest.cc" ]
     deps = [
@@ -2017,8 +1985,7 @@ if (rtc_include_tests) {
     ]
   }
 
-  rtc_library("merge_unittest") {
-    testonly = true
+  rtc_cc_test("merge_unittest") {
     defines = audio_coding_defines
     sources = [ "neteq/merge_unittest.cc" ]
     deps = [
@@ -2028,10 +1995,13 @@ if (rtc_include_tests) {
       "../../test:fileutils",
       "../../test:test_support",
     ]
+    data_deps = [ "../../resources:audio_coding_unittests_data" ]
+    if (is_ios) {
+      deps += [ "../../resources:audio_coding_unittests_bundle_data" ]
+    }
   }
 
-  rtc_library("neteq_decoder_plc_unittest") {
-    testonly = true
+  rtc_cc_test("neteq_decoder_plc_unittest") {
     defines = audio_coding_defines
     sources = [ "neteq/neteq_decoder_plc_unittest.cc" ]
     deps = [
@@ -2052,10 +2022,13 @@ if (rtc_include_tests) {
       "../../test:test_support",
       "../rtp_rtcp:rtp_rtcp_format",
     ]
+    data_deps = [ "../../resources:audio_coding_unittests_data" ]
+    if (is_ios) {
+      deps += [ "../../resources:audio_coding_unittests_bundle_data" ]
+    }
   }
 
-  rtc_library("neteq_impl_unittest") {
-    testonly = true
+  rtc_cc_test("neteq_impl_unittest") {
     defines = audio_coding_defines
     sources = [ "neteq/neteq_impl_unittest.cc" ]
     deps = [
@@ -2085,8 +2058,7 @@ if (rtc_include_tests) {
     ]
   }
 
-  rtc_library("neteq_network_stats_unittest") {
-    testonly = true
+  rtc_cc_test("neteq_network_stats_unittest") {
     defines = audio_coding_defines
     sources = [ "neteq/neteq_network_stats_unittest.cc" ]
     deps = [
@@ -2107,8 +2079,7 @@ if (rtc_include_tests) {
     ]
   }
 
-  rtc_library("neteq_stereo_unittest") {
-    testonly = true
+  rtc_cc_test("neteq_stereo_unittest") {
     defines = audio_coding_defines
     sources = [ "neteq/neteq_stereo_unittest.cc" ]
     deps = [
@@ -2130,10 +2101,13 @@ if (rtc_include_tests) {
       "../../test:fileutils",
       "../../test:test_support",
     ]
+    data_deps = [ "../../resources:audio_coding_unittests_data" ]
+    if (is_ios) {
+      deps += [ "../../resources:audio_coding_unittests_bundle_data" ]
+    }
   }
 
-  rtc_library("neteq_unittest") {
-    testonly = true
+  rtc_cc_test("neteq_unittest") {
     defines = audio_coding_defines
     sources = [ "neteq/neteq_unittest.cc" ]
     deps = [
@@ -2157,10 +2131,13 @@ if (rtc_include_tests) {
       "../rtp_rtcp:rtp_rtcp_format",
       "//third_party/abseil-cpp/absl/flags:flag",
     ]
+    data_deps = [ "../../resources:audio_coding_unittests_data" ]
+    if (is_ios) {
+      deps += [ "../../resources:audio_coding_unittests_bundle_data" ]
+    }
   }
 
-  rtc_library("normal_unittest") {
-    testonly = true
+  rtc_cc_test("normal_unittest") {
     defines = audio_coding_defines
     sources = [ "neteq/normal_unittest.cc" ]
     deps = [
@@ -2172,8 +2149,7 @@ if (rtc_include_tests) {
     ]
   }
 
-  rtc_library("packet_arrival_history_unittest") {
-    testonly = true
+  rtc_cc_test("packet_arrival_history_unittest") {
     defines = audio_coding_defines
     sources = [ "neteq/packet_arrival_history_unittest.cc" ]
     deps = [
@@ -2183,8 +2159,7 @@ if (rtc_include_tests) {
     ]
   }
 
-  rtc_library("packet_buffer_unittest") {
-    testonly = true
+  rtc_cc_test("packet_buffer_unittest") {
     defines = audio_coding_defines
     sources = [ "neteq/packet_buffer_unittest.cc" ]
     deps = [
@@ -2201,8 +2176,7 @@ if (rtc_include_tests) {
     ]
   }
 
-  rtc_library("random_vector_unittest") {
-    testonly = true
+  rtc_cc_test("random_vector_unittest") {
     defines = audio_coding_defines
     sources = [ "neteq/random_vector_unittest.cc" ]
     deps = [
@@ -2211,8 +2185,7 @@ if (rtc_include_tests) {
     ]
   }
 
-  rtc_library("red_payload_splitter_unittest") {
-    testonly = true
+  rtc_cc_test("red_payload_splitter_unittest") {
     defines = audio_coding_defines
     sources = [ "neteq/red_payload_splitter_unittest.cc" ]
     deps = [
@@ -2228,8 +2201,7 @@ if (rtc_include_tests) {
     ]
   }
 
-  rtc_library("reorder_optimizer_unittest") {
-    testonly = true
+  rtc_cc_test("reorder_optimizer_unittest") {
     defines = audio_coding_defines
     sources = [ "neteq/reorder_optimizer_unittest.cc" ]
     deps = [
@@ -2238,8 +2210,7 @@ if (rtc_include_tests) {
     ]
   }
 
-  rtc_library("statistics_calculator_unittest") {
-    testonly = true
+  rtc_cc_test("statistics_calculator_unittest") {
     defines = audio_coding_defines
     sources = [ "neteq/statistics_calculator_unittest.cc" ]
     deps = [
@@ -2250,8 +2221,7 @@ if (rtc_include_tests) {
     ]
   }
 
-  rtc_library("sync_buffer_unittest") {
-    testonly = true
+  rtc_cc_test("sync_buffer_unittest") {
     defines = audio_coding_defines
     sources = [ "neteq/sync_buffer_unittest.cc" ]
     deps = [
@@ -2262,8 +2232,7 @@ if (rtc_include_tests) {
     ]
   }
 
-  rtc_library("time_stretch_unittest") {
-    testonly = true
+  rtc_cc_test("time_stretch_unittest") {
     defines = audio_coding_defines
     sources = [ "neteq/time_stretch_unittest.cc" ]
     deps = [
@@ -2273,10 +2242,13 @@ if (rtc_include_tests) {
       "../../test:fileutils",
       "../../test:test_support",
     ]
+    data_deps = [ "../../resources:audio_coding_unittests_data" ]
+    if (is_ios) {
+      deps += [ "../../resources:audio_coding_unittests_bundle_data" ]
+    }
   }
 
-  rtc_library("timestamp_scaler_unittest") {
-    testonly = true
+  rtc_cc_test("timestamp_scaler_unittest") {
     defines = audio_coding_defines
     sources = [ "neteq/timestamp_scaler_unittest.cc" ]
     deps = [
@@ -2290,8 +2262,7 @@ if (rtc_include_tests) {
     ]
   }
 
-  rtc_library("input_audio_file_unittest") {
-    testonly = true
+  rtc_cc_test("input_audio_file_unittest") {
     defines = audio_coding_defines
     sources = [ "neteq/tools/input_audio_file_unittest.cc" ]
     deps = [
@@ -2301,8 +2272,7 @@ if (rtc_include_tests) {
     ]
   }
 
-  rtc_library("underrun_optimizer_unittest") {
-    testonly = true
+  rtc_cc_test("underrun_optimizer_unittest") {
     defines = audio_coding_defines
     sources = [ "neteq/underrun_optimizer_unittest.cc" ]
     deps = [
@@ -2312,8 +2282,7 @@ if (rtc_include_tests) {
     ]
   }
 
-  rtc_library("opus_complexity_unittest") {
-    testonly = true
+  rtc_cc_test("opus_complexity_unittest") {
     sources = [ "codecs/opus/opus_complexity_unittest.cc" ]
     deps = [
       ":neteq_test_tools",
@@ -2328,10 +2297,13 @@ if (rtc_include_tests) {
       "../../test:fileutils",
       "../../test:test_support",
     ]
+    data_deps = [ "../../resources:webrtc_perf_tests_data" ]
+    if (is_ios) {
+      deps += [ "../../resources:webrtc_perf_tests_bundle_data" ]
+    }
   }
 
-  rtc_library("neteq_performance_unittest") {
-    testonly = true
+  rtc_cc_test("neteq_performance_unittest") {
     sources = [ "neteq/test/neteq_performance_unittest.cc" ]
     deps = [
       ":neteq_test_support",
@@ -2341,5 +2313,9 @@ if (rtc_include_tests) {
       "../../test:test_support",
       "//third_party/abseil-cpp/absl/flags:flag",
     ]
+    data_deps = [ "../../resources:webrtc_perf_tests_data" ]
+    if (is_ios) {
+      deps += [ "../../resources:webrtc_perf_tests_bundle_data" ]
+    }
   }
 }

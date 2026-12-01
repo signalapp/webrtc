@@ -23,15 +23,16 @@
 #include <string>
 #include <vector>
 
+#include "absl/functional/any_invocable.h"
 #include "api/crypto/frame_decryptor_interface.h"
 #include "api/environment/environment.h"
 #include "api/frame_transformer_interface.h"
 #include "api/rtp_headers.h"
+#include "api/rtp_packet_infos.h"
 #include "api/scoped_refptr.h"
 #include "api/sequence_checker.h"
 #include "api/task_queue/pending_task_safety_flag.h"
 #include "api/task_queue/task_queue_base.h"
-#include "api/transport/rtp/rtp_source.h"
 #include "api/units/time_delta.h"
 #include "api/units/timestamp.h"
 #include "api/video/corruption_detection/frame_instrumentation_data.h"
@@ -47,7 +48,6 @@
 #include "call/video_receive_stream.h"
 #include "common_video/include/corruption_score_calculator.h"
 #include "modules/include/module_common_types.h"
-#include "modules/rtp_rtcp/source/source_tracker.h"
 #include "modules/video_coding/nack_requester.h"
 #include "modules/video_coding/video_receiver2.h"
 #include "rtc_base/race_checker.h"
@@ -204,8 +204,6 @@ class VideoReceiveStream2
   // SetMinimumPlayoutDelay is only called by A/V sync.
   bool SetMinimumPlayoutDelay(TimeDelta delay) override;
 
-  std::vector<webrtc::RtpSource> GetSources() const override;
-
   RecordingState SetAndGetRecordingState(RecordingState state,
                                          bool generate_key_frame) override;
   void GenerateKeyFrame() override;
@@ -257,10 +255,12 @@ class VideoReceiveStream2
 
   void UpdateHistograms();
   void ConfigureCodecs() RTC_RUN_ON(worker_sequence_checker_);
-  // Registers new decoders with the internal VideoReceiver2 database and
-  // deregisters any external decoder instances from `old_decoders` whose
-  // payload type or video format is no longer present in `new_decoders`.
-  void RegisterCodecsOnReceiver(const std::vector<Decoder>& old_decoders,
+  // Applies the difference between `old_decoders` and `new_decoders` to the
+  // internal VideoReceiver2 database. Removed or updated decoders, including
+  // their external decoder instances, are deregistered and added or updated
+  // decoders are registered. Unchanged decoders are left as is. Returns true if
+  // an external decoder instance was deregistered.
+  bool RegisterCodecsOnReceiver(const std::vector<Decoder>& old_decoders,
                                 const std::vector<Decoder>& new_decoders);
   std::vector<RtpVideoStreamReceiver2::ReceiveCodec> GetReceiveCodecConfig()
       const RTC_RUN_ON(worker_sequence_checker_);
@@ -283,6 +283,8 @@ class VideoReceiveStream2
       RTC_GUARDED_BY(worker_sequence_checker_);
   const uint32_t remote_ssrc_;
   VideoSinkInterface<VideoFrame>* const renderer_;
+  const absl::AnyInvocable<void(const RtpPacketInfos&, Timestamp) const>
+      on_frame_delivered_callback_;
   VideoDecoderFactory* const decoder_factory_;
   const bool require_frame_encryption_;
   const int num_cpu_cores_;
@@ -293,7 +295,6 @@ class VideoReceiveStream2
   bool decoder_running_ RTC_GUARDED_BY(worker_sequence_checker_) = false;
   bool decoder_stopped_ RTC_GUARDED_BY(decode_sequence_checker_) = true;
 
-  SourceTracker source_tracker_ RTC_GUARDED_BY(worker_sequence_checker_);
   ReceiveStatisticsProxy stats_proxy_;
   // Shared by media and rtx stream receivers, since the latter has no RtpRtcp
   // module of its own.
@@ -302,14 +303,15 @@ class VideoReceiveStream2
   const std::unique_ptr<VCMTiming> timing_;  // Jitter buffer experiment.
   VideoReceiver2 video_receiver_;
   std::unique_ptr<VideoSinkInterface<VideoFrame>> incoming_video_stream_;
-  RtpVideoStreamReceiver2 rtp_video_stream_receiver_;
-  std::unique_ptr<VideoStreamDecoder> video_stream_decoder_;
-  RtpStreamsSynchronizer rtp_stream_sync_;
 
   // Maximum wait times for keyframes and frames. Configurable through field
   // trials and may be adjusted dynamically (see `DetermineMaxWaitForFrame`).
   TimeDelta max_wait_for_keyframe_ RTC_GUARDED_BY(worker_sequence_checker_);
   TimeDelta max_wait_for_frame_ RTC_GUARDED_BY(worker_sequence_checker_);
+
+  RtpVideoStreamReceiver2 rtp_video_stream_receiver_;
+  std::unique_ptr<VideoStreamDecoder> video_stream_decoder_;
+  RtpStreamsSynchronizer rtp_stream_sync_;
 
   DecodeSynchronizer* const decode_sync_;
 

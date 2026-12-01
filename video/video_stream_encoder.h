@@ -17,6 +17,7 @@
 #include <deque>
 #include <memory>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include "absl/container/inlined_vector.h"
@@ -82,13 +83,20 @@ class VideoStreamEncoder : public VideoStreamEncoderInterface,
                            private EncodedImageCallback,
                            public VideoSourceRestrictionsListener {
  public:
-  // TODO(bugs.webrtc.org/12000): Reporting of VideoBitrateAllocation is being
-  // deprecated. Instead VideoLayersAllocation should be reported.
   enum class BitrateAllocationCallbackType {
-    kVideoBitrateAllocation,
-    kVideoBitrateAllocationWhenScreenSharing,
+    kNone,
     kVideoLayersAllocation
   };
+
+  // Adaptation resources and constraints to register while constructing the
+  // encoder. Only used by tests; production code leaves this empty.
+  // TODO(eshr): Move all adaptation tests out of VideoStreamEncoder tests.
+  struct AdaptationInjectionsForTest {
+    std::vector<std::pair<scoped_refptr<Resource>, VideoAdaptationReason>>
+        resources;
+    std::vector<AdaptationConstraint*> constraints;
+  };
+
   VideoStreamEncoder(
       const Environment& env,
       uint32_t number_of_cores,
@@ -100,14 +108,14 @@ class VideoStreamEncoder : public VideoStreamEncoderInterface,
       BitrateAllocationCallbackType allocation_cb_type,
       scoped_refptr<VideoEncoderFactory::EncoderSelectorInterface>
           encoder_selector = nullptr,
-      EncoderSwitchRequestCallback encoder_switch_request_callback = nullptr);
+      EncoderSwitchRequestCallback encoder_switch_request_callback = nullptr,
+      AdaptationInjectionsForTest adaptation_injections_for_test = {});
   ~VideoStreamEncoder() override;
 
   VideoStreamEncoder(const VideoStreamEncoder&) = delete;
   VideoStreamEncoder& operator=(const VideoStreamEncoder&) = delete;
 
   void AddAdaptationResource(scoped_refptr<Resource> resource) override;
-  std::vector<scoped_refptr<Resource>> GetAdaptationResources() override;
 
   void SetSource(VideoSourceInterface<VideoFrame>* source,
                  const DegradationPreference& degradation_preference) override;
@@ -145,30 +153,17 @@ class VideoStreamEncoder : public VideoStreamEncoderInterface,
                                double cwnd_reduce_ratio);
 
   void OnFramePrepared(size_t frame_identifier);
+  void OnFramePreparedOnEncoderQueue(size_t frame_identifier)
+      RTC_RUN_ON(encoder_queue_);
 
  protected:
   friend class VideoStreamEncoderFrameCadenceRestrictionTest;
-
-  // Used for testing. For example the `ScalingObserverInterface` methods must
-  // be called on `encoder_queue_`.
-  TaskQueueBase* encoder_queue() { return encoder_queue_.get(); }
 
   void OnVideoSourceRestrictionsUpdated(
       VideoSourceRestrictions restrictions,
       const VideoAdaptationCounters& adaptation_counters,
       scoped_refptr<Resource> reason,
       const VideoSourceRestrictions& unfiltered_restrictions) override;
-
-  // Used for injected test resources.
-  // TODO(eshr): Move all adaptation tests out of VideoStreamEncoder tests.
-  void InjectAdaptationResource(scoped_refptr<Resource> resource,
-                                VideoAdaptationReason reason);
-  void InjectAdaptationConstraint(AdaptationConstraint* adaptation_constraint);
-
-  void AddRestrictionsListenerForTesting(
-      VideoSourceRestrictionsListener* restrictions_listener);
-  void RemoveRestrictionsListenerForTesting(
-      VideoSourceRestrictionsListener* restrictions_listener);
 
  private:
   class CadenceCallback : public FrameCadenceAdapterInterface::Callback {
@@ -453,6 +448,8 @@ class VideoStreamEncoder : public VideoStreamEncoderInterface,
   // there's no need to continue encoding the same repeated frame.
   QualityConvergenceController quality_convergence_controller_
       RTC_GUARDED_BY(encoder_queue_);
+  // TODO(crbug.com/328598314): Remove once the feature is fully deployed.
+  const bool qcm_ignore_enhancement_temporal_layers_;
 
   // Enables encoder switching on initialization failures.
   bool switch_encoder_on_init_failures_;
@@ -495,6 +492,8 @@ class VideoStreamEncoder : public VideoStreamEncoderInterface,
   };
 
   std::deque<PreparingFrame> pending_mapped_frames_;
+
+  std::atomic<bool> is_stopped_ = false;
 };
 
 }  // namespace webrtc

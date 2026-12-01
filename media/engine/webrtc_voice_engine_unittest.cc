@@ -42,10 +42,11 @@
 #include "api/rtc_error.h"
 #include "api/rtp_header_extension_id.h"
 #include "api/rtp_headers.h"
+#include "api/rtp_packet_infos.h"
 #include "api/rtp_parameters.h"
 #include "api/scoped_refptr.h"
 #include "api/transport/bitrate_settings.h"
-#include "api/transport/rtp/rtp_source.h"
+#include "api/units/timestamp.h"
 #include "call/audio_receive_stream.h"
 #include "call/audio_send_stream.h"
 #include "call/audio_state.h"
@@ -189,7 +190,7 @@ std::vector<Codec> AddIdToCodecs(PayloadTypePicker& pt_mapper,
   std::vector<Codec> codecs = std::move(codecs_in);
   for (Codec& codec : codecs) {
     if (codec.id == Codec::kIdNotSet) {
-      auto id_or_error = pt_mapper.SuggestMapping(codec, nullptr);
+      auto id_or_error = pt_mapper.SuggestMapping(codec);
       EXPECT_TRUE(id_or_error.ok());
       if (id_or_error.ok()) {
         codec.id = id_or_error.value();
@@ -293,7 +294,8 @@ class WebRtcVoiceEngineTestFake : public ::testing::TestWithParam<bool> {
     send_channel_ = engine_->CreateSendChannel(env_, &call_, MediaConfig(),
                                                AudioOptions(), CryptoOptions());
     receive_channel_ = engine_->CreateReceiveChannel(
-        env_, &call_, MediaConfig(), AudioOptions(), CryptoOptions(), nullptr);
+        env_, &call_, MediaConfig(), AudioOptions(), CryptoOptions(), nullptr,
+        [](uint32_t, const RtpPacketInfos&, Timestamp) {});
     return true;
   }
 
@@ -944,6 +946,15 @@ TEST_P(WebRtcVoiceEngineTestFake, CreateSendStream) {
   EXPECT_EQ("", config.rtp.c_name);
   EXPECT_EQ(0u, config.rtp.extensions.size());
   EXPECT_EQ(SendImpl()->transport(), config.send_transport);
+}
+
+// Test that a send stream that is added after the MID has been set is created
+// with the MID.
+TEST_P(WebRtcVoiceEngineTestFake, CreateSendStreamWithMid) {
+  EXPECT_TRUE(SetupChannel());
+  send_channel_->SetMid("audio");
+  EXPECT_TRUE(send_channel_->AddSendStream(StreamParams::CreateLegacy(kSsrcX)));
+  EXPECT_EQ(GetSendStreamConfig(kSsrcX).rtp.mid, "audio");
 }
 
 // Test that we can add a receive stream and that it has the correct defaults.
@@ -3338,6 +3349,27 @@ TEST_P(WebRtcVoiceEngineTestFake, SetsSyncGroupFromStreamId) {
       << "SyncGroup should be set based on stream id";
 }
 
+// Enabling Sframe before a send stream is added is propagated to the stream
+// config at construction.
+TEST_P(WebRtcVoiceEngineTestFake, EnableSframePropagatesToSendStreamConfig) {
+  ASSERT_TRUE(SetupChannel());
+  send_channel_->EnableSframe();
+
+  ASSERT_TRUE(send_channel_->AddSendStream(StreamParams::CreateLegacy(kSsrcX)));
+
+  EXPECT_TRUE(GetSendStreamConfig(kSsrcX).sframe_options.required);
+}
+
+// Enabling Sframe on an existing send stream reconfigures it in place.
+TEST_P(WebRtcVoiceEngineTestFake, EnableSframeReconfiguresExistingSendStream) {
+  ASSERT_TRUE(SetupSendStream());
+  ASSERT_FALSE(GetSendStreamConfig(kSsrcX).sframe_options.required);
+
+  send_channel_->EnableSframe();
+
+  EXPECT_TRUE(GetSendStreamConfig(kSsrcX).sframe_options.required);
+}
+
 // TODO(solenberg): Remove, once recv streams are configured through Call.
 //                  (This is then covered by TestSetRecvRtpHeaderExtensions.)
 TEST_P(WebRtcVoiceEngineTestFake, ConfiguresAudioReceiveStreamRtpExtensions) {
@@ -3393,12 +3425,12 @@ TEST_P(WebRtcVoiceEngineTestFake, ConfiguresAudioReceiveStreamRtpExtensions) {
 TEST_P(WebRtcVoiceEngineTestFake, DeliverAudioPacket_Call) {
   // Test that packets are forwarded to the Call when configured accordingly.
   const uint32_t kAudioSsrc = 1;
-  CopyOnWriteBuffer kPcmuPacket(kPcmuFrame, sizeof(kPcmuFrame));
+  CopyOnWriteBuffer kPcmuPacket(kPcmuFrame);
   static const uint8_t kRtcp[] = {
       0x80, 0xc9, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
       0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
       0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
-  CopyOnWriteBuffer kRtcpPacket(kRtcp, sizeof(kRtcp));
+  CopyOnWriteBuffer kRtcpPacket(kRtcp);
 
   EXPECT_TRUE(SetupSendStream());
   VoiceMediaReceiveChannelInterface* media_channel = ReceiveImpl();
@@ -3564,17 +3596,6 @@ TEST_P(WebRtcVoiceEngineTestFake, PreservePlayoutWhenRecreateRecvStream) {
   EXPECT_TRUE(GetRecvStream(kSsrcX).started());
 }
 
-// Tests when GetSources is called with non-existing ssrc, it will return an
-// empty list of RtpSource without crashing.
-TEST_P(WebRtcVoiceEngineTestFake, GetSourcesWithNonExistingSsrc) {
-  // Setup an recv stream with `kSsrcX`.
-  SetupRecvStream();
-  WebRtcVoiceReceiveChannel* media_channel = ReceiveImpl();
-  // Call GetSources with `kSsrcY` which doesn't exist.
-  std::vector<RtpSource> sources = media_channel->GetSources(kSsrcY);
-  EXPECT_EQ(0u, sources.size());
-}
-
 // Tests that the library initializes and shuts down properly.
 TEST(WebRtcVoiceEngineTest, StartupShutdown) {
   test::RunLoop run_loop;
@@ -3597,8 +3618,9 @@ TEST(WebRtcVoiceEngineTest, StartupShutdown) {
                                  CryptoOptions());
     EXPECT_TRUE(send_channel);
     std::unique_ptr<VoiceMediaReceiveChannelInterface> receive_channel =
-        engine.CreateReceiveChannel(env, call.get(), MediaConfig(),
-                                    AudioOptions(), CryptoOptions(), nullptr);
+        engine.CreateReceiveChannel(
+            env, call.get(), MediaConfig(), AudioOptions(), CryptoOptions(),
+            nullptr, [](uint32_t, const RtpPacketInfos&, Timestamp) {});
     EXPECT_TRUE(receive_channel);
   }
 }
@@ -3625,8 +3647,9 @@ TEST(WebRtcVoiceEngineTest, StartupShutdownWithExternalADM) {
                                    AudioOptions(), CryptoOptions());
       EXPECT_TRUE(send_channel);
       std::unique_ptr<VoiceMediaReceiveChannelInterface> receive_channel =
-          engine.CreateReceiveChannel(env, call.get(), MediaConfig(),
-                                      AudioOptions(), CryptoOptions(), nullptr);
+          engine.CreateReceiveChannel(
+              env, call.get(), MediaConfig(), AudioOptions(), CryptoOptions(),
+              nullptr, [](uint32_t, const RtpPacketInfos&, Timestamp) {});
       EXPECT_TRUE(receive_channel);
     }
     // The engine/channel should have dropped their references.
@@ -3733,9 +3756,9 @@ TEST(WebRtcVoiceEngineTest, SetRecvCodecs) {
     AutoInitTerminate init_term(engine);
     std::unique_ptr<Call> call =
         Call::Create(CallConfig::CreateSingleThreaded(env));
-    WebRtcVoiceReceiveChannel channel(env, &engine, MediaConfig(),
-                                      AudioOptions(), CryptoOptions(),
-                                      call.get(), nullptr);
+    WebRtcVoiceReceiveChannel channel(
+        env, &engine, MediaConfig(), AudioOptions(), CryptoOptions(),
+        call.get(), nullptr, [](uint32_t, const RtpPacketInfos&, Timestamp) {});
     AudioReceiverParameters parameters;
     parameters.codecs = ReceiveCodecsWithId(engine);
     EXPECT_TRUE(channel.SetReceiverParameters(parameters));

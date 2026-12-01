@@ -11,6 +11,7 @@
 #include "modules/pacing/pacing_controller.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -1748,17 +1749,17 @@ TEST_F(PacingControllerTest, ProbeClusterId) {
   const size_t kPacketSize = 1200;
 
   auto pacer = std::make_unique<PacingController>(&clock_, &callback, trials_);
-  pacer->CreateProbeClusters(std::vector<ProbeClusterConfig>(
-      {{.at_time = clock_.CurrentTime(),
-        .target_data_rate = kFirstClusterRate,
-        .target_duration = TimeDelta::Millis(15),
-        .target_probe_count = 5,
-        .id = 0},
-       {.at_time = clock_.CurrentTime(),
-        .target_data_rate = kSecondClusterRate,
-        .target_duration = TimeDelta::Millis(15),
-        .target_probe_count = 5,
-        .id = 1}}));
+  pacer->CreateProbeClusters(
+      std::array{ProbeClusterConfig{.at_time = clock_.CurrentTime(),
+                                    .target_data_rate = kFirstClusterRate,
+                                    .target_duration = TimeDelta::Millis(15),
+                                    .target_probe_count = 5,
+                                    .id = 0},
+                 ProbeClusterConfig{.at_time = clock_.CurrentTime(),
+                                    .target_data_rate = kSecondClusterRate,
+                                    .target_duration = TimeDelta::Millis(15),
+                                    .target_probe_count = 5,
+                                    .id = 1}});
   pacer->SetPacerConfig(PacerConfig::Create(
       clock_.CurrentTime(), /*send_rate=*/kTargetRate * kPaceMultiplier,
       /*pad_rate=*/kTargetRate));
@@ -1964,17 +1965,17 @@ TEST_F(PacingControllerTest, NoProbingWhilePaused) {
   pacer->SetPacerConfig(PacerConfig::Create(
       clock_.CurrentTime(), /*send_rate=*/kTargetRate * kPaceMultiplier,
       DataRate::Zero()));
-  pacer->CreateProbeClusters(std::vector<ProbeClusterConfig>(
-      {{.at_time = clock_.CurrentTime(),
-        .target_data_rate = kFirstClusterRate,
-        .target_duration = TimeDelta::Millis(15),
-        .target_probe_count = 5,
-        .id = 0},
-       {.at_time = clock_.CurrentTime(),
-        .target_data_rate = kSecondClusterRate,
-        .target_duration = TimeDelta::Millis(15),
-        .target_probe_count = 5,
-        .id = 1}}));
+  pacer->CreateProbeClusters(
+      std::array{ProbeClusterConfig{.at_time = clock_.CurrentTime(),
+                                    .target_data_rate = kFirstClusterRate,
+                                    .target_duration = TimeDelta::Millis(15),
+                                    .target_probe_count = 5,
+                                    .id = 0},
+                 ProbeClusterConfig{.at_time = clock_.CurrentTime(),
+                                    .target_data_rate = kSecondClusterRate,
+                                    .target_duration = TimeDelta::Millis(15),
+                                    .target_probe_count = 5,
+                                    .id = 1}});
 
   // Send at least one packet so probing can initate.
   SendAndExpectPacket(pacer.get(), RtpPacketMediaType::kVideo, ssrc,
@@ -2649,6 +2650,110 @@ TEST_F(PacingControllerTest, FlushesPacketsOnKeyFrames) {
                                     /*is_padding=*/false));
   AdvanceTimeUntil(pacer->NextSendTime());
   pacer->ProcessPackets();
+}
+
+TEST_F(PacingControllerTest,
+       FlushedPacketsSentWithAllowSendingFalseWhenEnabled) {
+  const uint32_t kSsrc = 12345;
+  const uint32_t kRtxSsrc = 12346;
+
+  FieldTrials trials =
+      CreateTestFieldTrials("WebRTC-RetransmitFlushedPackets/Enabled/");
+  NiceMock<MockPacketSender> callback;
+  EXPECT_CALL(callback, GetRtxSsrcForMedia(kSsrc))
+      .WillRepeatedly(Return(kRtxSsrc));
+  PacingController pacer(&clock_, &callback, trials);
+  pacer.SetPacerConfig(
+      PacerConfig::Create(clock_.CurrentTime(), kTargetRate, DataRate::Zero()));
+
+  // Enqueue two video packets.
+  pacer.EnqueuePacket(BuildPacket(RtpPacketMediaType::kVideo, kSsrc,
+                                  /*sequence_number=*/1, /*capture_time_ms=*/1,
+                                  /*size_bytes=*/100));
+  pacer.EnqueuePacket(BuildPacket(RtpPacketMediaType::kVideo, kSsrc,
+                                  /*sequence_number=*/2, /*capture_time_ms=*/1,
+                                  /*size_bytes=*/100));
+  EXPECT_EQ(pacer.QueueSizePackets(), 2u);
+
+  // When keyframe is enqueued, the previous 2 packets should be flushed,
+  // marked as allow_sending == false, and passed to callback.SendPacket.
+  std::vector<std::unique_ptr<RtpPacketToSend>> flushed_packets;
+  EXPECT_CALL(callback, SendPacket)
+      .WillRepeatedly([&](std::unique_ptr<RtpPacketToSend> packet,
+                          const PacedPacketInfo& /* cluster_info */) {
+        flushed_packets.push_back(std::move(packet));
+      });
+
+  auto keyframe_packet =
+      BuildPacket(RtpPacketMediaType::kVideo, kSsrc,
+                  /*sequence_number=*/3, /*capture_time_ms=*/2,
+                  /*size_bytes=*/1000);
+  keyframe_packet->set_is_key_frame(true);
+  keyframe_packet->set_first_packet_of_frame(true);
+  pacer.EnqueuePacket(std::move(keyframe_packet));
+
+  EXPECT_THAT(
+      flushed_packets,
+      ElementsAre(
+          Pointee(AllOf(Property(&RtpPacketToSend::allow_sending, false),
+                        Property(&RtpPacketToSend::SequenceNumber, 1))),
+          Pointee(AllOf(Property(&RtpPacketToSend::allow_sending, false),
+                        Property(&RtpPacketToSend::SequenceNumber, 2)))));
+  EXPECT_EQ(pacer.QueueSizePackets(), 1u);
+
+  // The remaining packet in queue should be the keyframe packet, which is
+  // allowed to be sent.
+  EXPECT_CALL(
+      callback,
+      SendPacket(AllOf(Pointee(Property(&RtpPacketToSend::allow_sending, true)),
+                       Pointee(Property(&RtpPacketToSend::SequenceNumber, 3))),
+                 _));
+  AdvanceTimeUntil(pacer.NextSendTime());
+  pacer.ProcessPackets();
+}
+
+TEST_F(PacingControllerTest, FlushedPacketsDroppedWhenDisabled) {
+  const uint32_t kSsrc = 12345;
+  const uint32_t kRtxSsrc = 12346;
+
+  NiceMock<MockPacketSender> callback;
+  EXPECT_CALL(callback, GetRtxSsrcForMedia(kSsrc))
+      .WillRepeatedly(Return(kRtxSsrc));
+  PacingController pacer(&clock_, &callback, trials_);
+  pacer.SetPacerConfig(
+      PacerConfig::Create(clock_.CurrentTime(), kTargetRate, DataRate::Zero()));
+
+  // Enqueue two video packets.
+  pacer.EnqueuePacket(BuildPacket(RtpPacketMediaType::kVideo, kSsrc,
+                                  /*sequence_number=*/1, /*capture_time_ms=*/1,
+                                  /*size_bytes=*/100));
+  pacer.EnqueuePacket(BuildPacket(RtpPacketMediaType::kVideo, kSsrc,
+                                  /*sequence_number=*/2, /*capture_time_ms=*/1,
+                                  /*size_bytes=*/100));
+  EXPECT_EQ(pacer.QueueSizePackets(), 2u);
+
+  // When keyframe is enqueued with trial disabled, flushed packets must NOT be
+  // passed to callback.SendPacket (they are silently dropped).
+  EXPECT_CALL(callback, SendPacket).Times(0);
+
+  auto keyframe_packet =
+      BuildPacket(RtpPacketMediaType::kVideo, kSsrc,
+                  /*sequence_number=*/3, /*capture_time_ms=*/2,
+                  /*size_bytes=*/1000);
+  keyframe_packet->set_is_key_frame(true);
+  keyframe_packet->set_first_packet_of_frame(true);
+  pacer.EnqueuePacket(std::move(keyframe_packet));
+
+  EXPECT_EQ(pacer.QueueSizePackets(), 1u);
+
+  // The remaining packet in queue is the keyframe packet.
+  EXPECT_CALL(
+      callback,
+      SendPacket(AllOf(Pointee(Property(&RtpPacketToSend::allow_sending, true)),
+                       Pointee(Property(&RtpPacketToSend::SequenceNumber, 3))),
+                 _));
+  AdvanceTimeUntil(pacer.NextSendTime());
+  pacer.ProcessPackets();
 }
 
 TEST_F(PacingControllerTest, CanControlQueueSizeUsingTtl) {

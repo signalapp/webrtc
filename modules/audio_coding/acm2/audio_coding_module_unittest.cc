@@ -373,6 +373,65 @@ TEST(AudioCodingModule, DoesResetEncoder) {
   acm->Reset();
 }
 
+TEST(AudioCodingModule, PassesEncodedInfoOptionalsToPacketizationCallback) {
+  class TestAudioPacketizationCallback : public AudioPacketizationCallback {
+   public:
+    int32_t SendData(AudioFrameType frame_type,
+                     uint8_t payload_type,
+                     uint32_t timestamp,
+                     const uint8_t* payload_data,
+                     size_t payload_len_bytes,
+                     int64_t absolute_capture_timestamp_ms,
+                     std::optional<uint8_t> audio_level_dbov,
+                     std::optional<std::vector<uint32_t>> csrcs) override {
+      last_capture_time_ms = absolute_capture_timestamp_ms;
+      last_audio_level_dbov = audio_level_dbov;
+      last_csrcs = std::move(csrcs);
+      return 0;
+    }
+    int64_t last_capture_time_ms = -1;
+    std::optional<uint8_t> last_audio_level_dbov;
+    std::optional<std::vector<uint32_t>> last_csrcs;
+  };
+
+  std::unique_ptr<AudioCodingModule> acm = AudioCodingModule::Create();
+  TestAudioPacketizationCallback transport;
+  acm->RegisterTransportCallback(&transport);
+
+  auto encoder = std::make_unique<MockAudioEncoder>();
+  MockAudioEncoder* encoder_mock = encoder.get();
+  EXPECT_CALL(*encoder_mock, SampleRateHz())
+      .WillRepeatedly(testing::Return(16000));
+  EXPECT_CALL(*encoder_mock, NumChannels()).WillRepeatedly(testing::Return(1));
+  EXPECT_CALL(*encoder_mock, RtpTimestampRateHz())
+      .WillRepeatedly(testing::Return(16000));
+  EXPECT_CALL(*encoder_mock, Num10MsFramesInNextPacket())
+      .WillRepeatedly(testing::Return(1));
+  AudioEncoder::EncodedInfo info;
+  info.encoded_bytes = 10;
+  info.send_even_if_empty = true;
+  info.speech = true;
+  info.audio_level_dbov_override = 42;
+  info.absolute_capture_timestamp_ms_override = 99999;
+  info.csrcs_override = std::vector<uint32_t>{1234, 5678};
+  EXPECT_CALL(*encoder_mock, EncodeImpl(_, _, _))
+      .WillOnce(MockAudioEncoder::FakeEncoding(info));
+
+  acm->SetEncoder(std::move(encoder));
+
+  AudioFrame frame;
+  int16_t audio_data[160] = {0};
+  frame.UpdateFrame(0, audio_data, 160, 16000,
+                    AudioFrame::SpeechType::kNormalSpeech,
+                    AudioFrame::VADActivity::kVadActive, 1);
+  acm->Add10MsData(frame);
+
+  EXPECT_EQ(transport.last_capture_time_ms, 99999);
+  EXPECT_EQ(transport.last_audio_level_dbov, 42);
+  ASSERT_TRUE(transport.last_csrcs.has_value());
+  EXPECT_THAT(*transport.last_csrcs, ::testing::ElementsAre(1234, 5678));
+}
+
 class AcmAbsoluteCaptureTimestamp : public ::testing::Test {
  public:
   AcmAbsoluteCaptureTimestamp() : audio_frame_(kSampleRateHz, kNumChannels) {}
@@ -580,7 +639,7 @@ class AcmSenderBitExactnessOldApi : public ::testing::Test,
           payload_checksum_->Finish(checksum_view.data(), checksum_view.size());
           return checksum_view.size();
         });
-    checksum_string = hex_encode(checksum_result);
+    checksum_string = HexEncode(checksum_result);
     ExpectChecksumEq(payload_checksum_ref, checksum_string);
 
     // Verify number of packets produced.

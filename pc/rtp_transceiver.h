@@ -31,6 +31,7 @@
 #include "api/media_stream_interface.h"
 #include "api/media_types.h"
 #include "api/rtc_error.h"
+#include "api/rtp_packet_infos.h"
 #include "api/rtp_parameters.h"
 #include "api/rtp_receiver_interface.h"
 #include "api/rtp_sender_interface.h"
@@ -40,6 +41,7 @@
 #include "api/sequence_checker.h"
 #include "api/task_queue/pending_task_safety_flag.h"
 #include "api/task_queue/task_queue_base.h"
+#include "api/units/timestamp.h"
 #include "api/video/video_bitrate_allocator_factory.h"
 #include "media/base/codec.h"
 #include "media/base/media_channel.h"
@@ -442,6 +444,13 @@ class RtpTransceiver : public RtpTransceiverInterface {
   VoiceMediaReceiveChannelInterface* voice_media_receive_channel();
 
  private:
+  void OnFrameDeliveredOnSignalingThread(uint32_t ssrc,
+                                         const RtpPacketInfos& infos,
+                                         Timestamp timestamp);
+  absl::AnyInvocable<void(uint32_t ssrc, const RtpPacketInfos&, Timestamp)
+                         const>
+  GetOnFrameDeliveredCallback();
+
   VoiceChannelFactoryInterface* voice_channel_factory() const {
     return context_->voice_channel_factory();
   }

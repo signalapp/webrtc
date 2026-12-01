@@ -12,11 +12,11 @@
 // Everything declared/defined in this header is only required when WebRTC is
 // build with H264 support, please do not move anything out of the
 // #ifdef unless needed and tested.
+#include <span>
+
 #include "api/units/time_delta.h"
 #include "modules/video_coding/utility/frame_sampler.h"
 #ifdef WEBRTC_USE_H264
-
-#include "modules/video_coding/codecs/h264/h264_encoder_impl.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -42,7 +42,9 @@
 #include "api/video_codecs/scalability_mode.h"
 #include "api/video_codecs/video_codec.h"
 #include "api/video_codecs/video_encoder.h"
+#include "common_video/h264/h264_common.h"
 #include "common_video/libyuv/include/webrtc_libyuv.h"
+#include "modules/video_coding/codecs/h264/h264_encoder_impl.h"
 #include "modules/video_coding/codecs/h264/include/h264.h"
 #include "modules/video_coding/codecs/h264/include/h264_globals.h"
 #include "modules/video_coding/codecs/interface/common_constants.h"
@@ -138,29 +140,6 @@ std::optional<ScalabilityMode> ScalabilityModeFromTemporalLayers(
   }
   return std::nullopt;
 }
-
-bool IsValidResolution(int width, int height) {
-  // H.264 Level 5.2 limits:
-  // Max macroblocks per frame (MaxFS) = 36864
-  // Max width/height in macroblocks = Sqrt(MaxFS * 8) = 543
-  // A macroblock is 16x16.
-  const int64_t width_in_mbs = (static_cast<int64_t>(width) + 15) / 16;
-  const int64_t height_in_mbs = (static_cast<int64_t>(height) + 15) / 16;
-
-  if (width_in_mbs * height_in_mbs > 36864) {
-    return false;
-  }
-
-  // Aspect ratio check:
-  // PicWidthInMbs <= Sqrt(MaxFS * 8)
-  // FrameHeightInMbs <= Sqrt(MaxFS * 8)
-  if (width_in_mbs > 543 || height_in_mbs > 543) {
-    return false;
-  }
-
-  return true;
-}
-
 }  // namespace
 
 // Helper method used by H264EncoderImpl::Encode.
@@ -287,8 +266,8 @@ int32_t H264EncoderImpl::InitEncode(const VideoCodec* inst,
   }
 
   for (int i = 0; i < number_of_streams; ++i) {
-    if (!IsValidResolution(codec_.simulcastStream[i].width,
-                           codec_.simulcastStream[i].height)) {
+    if (!H264::IsValidResolution(codec_.simulcastStream[i].width,
+                                 codec_.simulcastStream[i].height)) {
       RTC_LOG(LS_ERROR) << "InitEncode: Invalid stream resolution: "
                         << codec_.simulcastStream[i].width << "x"
                         << codec_.simulcastStream[i].height;
@@ -456,6 +435,51 @@ void H264EncoderImpl::SetRates(const RateControlParameters& parameters) {
       configurations_[i].SetStreamState(false);
     }
   }
+}
+
+void H264EncoderImpl::SetComplexity(
+    std::span<const VideoCodecComplexity> complexity_by_spatial_layer,
+    ComplexityControlMode /*complexity_control_mode*/) {
+  if (encoders_.empty()) {
+    return;
+  }
+  size_t stream_idx = encoders_.size() - 1;
+  for (size_t i = 0; i < encoders_.size(); ++i, --stream_idx) {
+    const VideoCodecComplexity complexity =
+        complexity_by_spatial_layer.empty()
+            ? VideoCodecComplexity::kComplexityNormal
+            : complexity_by_spatial_layer[std::min(
+                  stream_idx, complexity_by_spatial_layer.size() - 1)];
+    int32_t complexity_mode = LOW_COMPLEXITY;
+    switch (complexity) {
+      case VideoCodecComplexity::kComplexityLow:
+      case VideoCodecComplexity::kComplexityNormal:
+        complexity_mode = LOW_COMPLEXITY;
+        break;
+      case VideoCodecComplexity::kComplexityHigh:
+        complexity_mode = MEDIUM_COMPLEXITY;
+        break;
+      case VideoCodecComplexity::kComplexityHigher:
+      case VideoCodecComplexity::kComplexityMax:
+        complexity_mode = HIGH_COMPLEXITY;
+        break;
+    }
+    encoders_[i]->SetOption(ENCODER_OPTION_COMPLEXITY, &complexity_mode);
+  }
+}
+
+std::optional<ECOMPLEXITY_MODE> H264EncoderImpl::ComplexityModeForTesting(
+    size_t stream_idx) const {
+  if (stream_idx >= encoders_.size()) {
+    return std::nullopt;
+  }
+  size_t encoder_idx = encoders_.size() - 1 - stream_idx;
+  int32_t complexity_mode = 0;
+  if (encoders_[encoder_idx]->GetOption(ENCODER_OPTION_COMPLEXITY,
+                                        &complexity_mode) != 0) {
+    return std::nullopt;
+  }
+  return static_cast<ECOMPLEXITY_MODE>(complexity_mode);
 }
 
 int32_t H264EncoderImpl::Encode(

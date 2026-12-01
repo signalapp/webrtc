@@ -8,38 +8,58 @@
  *  be found in the AUTHORS file in the root of the source tree.
  */
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "absl/algorithm/container.h"
 #include "absl/functional/any_invocable.h"
+#include "api/audio_codecs/audio_encoder_factory.h"
+#include "api/audio_codecs/audio_format.h"
 #include "api/audio_options.h"
+#include "api/call/bitrate_allocation.h"
 #include "api/crypto/crypto_options.h"
 #include "api/crypto/frame_decryptor_interface.h"
 #include "api/crypto/frame_encryptor_interface.h"
 #include "api/dtmf_sender_interface.h"
+#include "api/encoded_audio_frame_injector_interface.h"
+#include "api/encoded_video_frame_injector_interface.h"
 #include "api/environment/environment.h"
+#include "api/frame_transformer_interface.h"
 #include "api/make_ref_counted.h"
 #include "api/media_stream_interface.h"
 #include "api/rtc_error.h"
+#include "api/rtp_packet_infos.h"
 #include "api/rtp_parameters.h"
 #include "api/rtp_receiver_interface.h"
 #include "api/scoped_refptr.h"
+#include "api/sframe/sframe_decryptor_interface.h"
 #include "api/sframe/sframe_encryptor_interface.h"
 #include "api/sframe/sframe_types.h"
 #include "api/task_queue/task_queue_base.h"
 #include "api/test/fake_frame_decryptor.h"
 #include "api/test/fake_frame_encryptor.h"
+#include "api/test/mock_transformable_video_frame.h"
 #include "api/test/rtc_error_matchers.h"
+#include "api/units/data_rate.h"
+#include "api/units/timestamp.h"
 #include "api/video/builtin_video_bitrate_allocator_factory.h"
+#include "api/video/encoded_image.h"
 #include "api/video/video_bitrate_allocator_factory.h"
 #include "api/video/video_codec_constants.h"
+#include "api/video/video_codec_type.h"
+#include "api/video/video_frame_metadata.h"
+#include "api/video_codecs/sdp_video_format.h"
+#include "api/video_codecs/video_codec.h"
+#include "api/video_codecs/video_encoder.h"
+#include "api/video_codecs/video_encoder_factory.h"
 #include "media/base/codec.h"
 #include "media/base/fake_media_engine.h"
 #include "media/base/media_channel.h"
@@ -49,14 +69,19 @@
 #include "media/base/stream_params.h"
 #include "media/base/test_utils.h"
 #include "media/engine/fake_webrtc_call.h"
+#include "modules/sframe/sframe_encryption_config.h"
+#include "modules/sframe/sframe_media_encryptor_interface.h"
 #include "p2p/base/p2p_constants.h"
 #include "p2p/dtls/dtls_transport_internal.h"
 #include "p2p/dtls/fake_dtls_transport.h"
 #include "pc/audio_rtp_receiver.h"
 #include "pc/audio_track.h"
 #include "pc/dtls_srtp_transport.h"
+#include "pc/encoded_audio_frame_injector.h"
+#include "pc/encoded_video_frame_injector.h"
 #include "pc/local_audio_source.h"
 #include "pc/media_stream.h"
+#include "pc/rtp_receiver_proxy.h"
 #include "pc/rtp_sender.h"
 #include "pc/rtp_transport_internal.h"
 #include "pc/scoped_operations_batcher.h"
@@ -64,6 +89,7 @@
 #include "pc/video_rtp_receiver.h"
 #include "pc/video_track.h"
 #include "rtc_base/checks.h"  // IWYU pragma: keep
+#include "rtc_base/task_queue_for_test.h"
 #include "rtc_base/thread.h"
 #include "rtc_base/unique_id_generator.h"
 #include "test/create_test_environment.h"
@@ -95,6 +121,7 @@ class MockSetStreamsObserver : public RtpSenderBase::SetStreamsObserver {
 
 
 using ::testing::ContainerEq;
+using ::testing::MockFunction;
 using RidList = std::vector<std::string>;
 
 class MockVideoMediaSendChannel : public FakeVideoMediaSendChannel {
@@ -109,7 +136,49 @@ class MockVideoMediaSendChannel : public FakeVideoMediaSendChannel {
     last_set_frame_encryptor_ = frame_encryptor;
   }
 
+  bool SetEncoderFactoryOverride(
+      uint32_t ssrc,
+      std::unique_ptr<VideoEncoderFactory> encoder_factory) override {
+    last_encoder_factory_override_ = std::move(encoder_factory);
+    return true;
+  }
+
+  void ResetEncoderFactoryOverride(uint32_t ssrc) override {
+    reset_encoder_factory_called_ = true;
+    last_encoder_factory_override_ = nullptr;
+  }
+
+  void SetSframeEncryptionConfig(
+      SframeEncryptionConfig sframe_encryption_config) override {
+    last_set_sframe_encryption_config_ = std::move(sframe_encryption_config);
+  }
+
   scoped_refptr<FrameEncryptorInterface> last_set_frame_encryptor_;
+  std::unique_ptr<VideoEncoderFactory> last_encoder_factory_override_;
+  bool reset_encoder_factory_called_ = false;
+  std::optional<SframeEncryptionConfig> last_set_sframe_encryption_config_;
+};
+
+class MockVoiceMediaSendChannel : public FakeVoiceMediaSendChannel {
+ public:
+  MockVoiceMediaSendChannel(const AudioOptions& options,
+                            TaskQueueBase* network_thread)
+      : FakeVoiceMediaSendChannel(options, network_thread) {}
+
+  bool SetEncoderFactoryOverride(
+      uint32_t ssrc,
+      scoped_refptr<AudioEncoderFactory> encoder_factory) override {
+    last_encoder_factory_override_ = std::move(encoder_factory);
+    return true;
+  }
+
+  void ResetEncoderFactoryOverride(uint32_t ssrc) override {
+    reset_encoder_factory_called_ = true;
+    last_encoder_factory_override_ = nullptr;
+  }
+
+  scoped_refptr<AudioEncoderFactory> last_encoder_factory_override_;
+  bool reset_encoder_factory_called_ = false;
 };
 
 class RtpSenderReceiverTest
@@ -139,9 +208,10 @@ class RtpSenderReceiverTest
         video_bitrate_allocator_factory_.get(), nullptr, nullptr);
     voice_media_receive_channel_ = media_engine_->voice().CreateReceiveChannel(
         env_, &fake_call_, MediaConfig(), AudioOptions(), CryptoOptions(),
-        nullptr);
+        nullptr, nullptr);
     video_media_receive_channel_ = media_engine_->video().CreateReceiveChannel(
-        env_, &fake_call_, MediaConfig(), CryptoOptions(), nullptr);
+        env_, &fake_call_, MediaConfig(), CryptoOptions(), nullptr,
+        [](uint32_t, const RtpPacketInfos&, Timestamp) {});
 
     // Create streams for predefined SSRCs. Streams need to exist in order
     // for the senders and receievers to apply parameters to them.
@@ -193,6 +263,12 @@ class RtpSenderReceiverTest
         CreateAudioCodec(106, "telephone-event", 8000, 1);
     params.codecs.push_back(kTelephoneEventCodec);
     voice_media_send_channel()->SetSenderParameters(params);
+  }
+
+  scoped_refptr<VideoTrackInterface> CreateVideoTrack(bool is_screencast) {
+    scoped_refptr<VideoTrackSourceInterface> source(
+        FakeVideoTrackSource::Create(is_screencast));
+    return VideoTrack::Create(kVideoTrackId, source, Thread::Current());
   }
 
   void AddVideoTrack() { AddVideoTrack(false); }
@@ -301,6 +377,19 @@ class RtpSenderReceiverTest
           /*init_send_encodings=*/{}, /*simulcast_rejected=*/false,
           /*initial_simulcast_layers=*/{});
     });
+  }
+
+  // Creates a sender that accepts Sframe and has no track, leaving the send
+  // SSRC unassigned until SetSsrc() runs. Empty encodings keep SetSsrc() out of
+  // the parameter path, which expects a send stream on the media channel.
+  void CreateVideoRtpSenderWithSframe() {
+    video_rtp_sender_ = VideoRtpSender::Create(
+        CreateTestEnvironment(), signaling_thread_, worker_thread_.get(),
+        /*id=*/"", /*set_streams_observer=*/nullptr,
+        []() -> RTCError { return RTCError::OK(); }, video_media_send_channel(),
+        /*init_send_encodings=*/{}, /*simulcast_rejected=*/false,
+        /*initial_simulcast_layers=*/{});
+    video_rtp_sender_->set_init_send_encodings({});
   }
 
   void DestroyAudioRtpSender() {
@@ -576,9 +665,28 @@ class RtpSenderReceiverTest
         voice_media_receive_channel_.get());
   }
 
-  void SetSsrc(uint32_t ssrc, RtpSenderInternal& sender) {
+  // `layer_count` is the number of send layers the local description would
+  // describe for the stream; the default covers the single layer case.
+  void SetSsrc(uint32_t ssrc,
+               RtpSenderInternal& sender,
+               size_t layer_count = 1) {
     ScopedOperationsBatcher worker_tasks(worker_thread_.get());
-    worker_tasks.AddWithFinalizer(sender.SetSsrcTask(ssrc));
+    worker_tasks.AddWithFinalizer(sender.SetSsrcTask(ssrc, layer_count));
+  }
+
+  // Expects `sender` to return the parameters that `media_channel` reports for
+  // `ssrc`, from its cache, i.e. without a blocking call.
+  void ExpectParametersFromCache(const RtpSenderInternal& sender,
+                                 MediaSendChannelInterface* media_channel,
+                                 uint32_t ssrc) {
+    RtpParameters parameters;
+    {
+      RTC_DCHECK_DISALLOW_THREAD_BLOCKING_CALLS();
+      parameters = sender.GetParametersInternal(/*with_all_layers=*/false);
+    }
+    EXPECT_EQ(parameters, worker_thread_->BlockingCall([&] {
+      return media_channel->GetRtpSendParameters(ssrc);
+    }));
   }
 
   test::RunLoop run_loop_;
@@ -1224,6 +1332,421 @@ TEST_F(RtpSenderReceiverTest, VideoSenderCanSetParameters) {
   DestroyVideoRtpSender();
 }
 
+TEST_F(RtpSenderReceiverTest, CreateVideoFrameInjector) {
+  CreateVideoRtpSenderWithNoTrack();
+
+  bool keyframe_called = false;
+  KeyFrameCallback keyframe_callback = [&keyframe_called]() {
+    keyframe_called = true;
+  };
+
+  int32_t last_allocated_bitrate = 0;
+  int32_t last_available_outgoing_bitrate = 0;
+  BitrateInfoCallback bitrate_callback =
+      [&last_allocated_bitrate, &last_available_outgoing_bitrate](
+          int32_t allocated_bitrate, int32_t available_outgoing_bitrate) {
+        last_allocated_bitrate = allocated_bitrate;
+        last_available_outgoing_bitrate = available_outgoing_bitrate;
+      };
+
+  auto injector = video_rtp_sender_->CreateEncodedVideoFrameInjector(
+      std::move(keyframe_callback), std::move(bitrate_callback));
+  ASSERT_TRUE(injector);
+
+  // When frame injector is active, public track API returns nullptr.
+  EXPECT_FALSE(video_rtp_sender_->track());
+
+  // Test callbacks route correctly.
+  auto* injector_impl = static_cast<EncodedVideoFrameInjector*>(injector.get());
+  injector_impl->InvokeKeyFrameCallback();
+  EXPECT_TRUE(keyframe_called);
+
+  injector_impl->InvokeBitrateInfoCallback(12345, 67890);
+  EXPECT_EQ(12345, last_allocated_bitrate);
+  EXPECT_EQ(67890, last_available_outgoing_bitrate);
+
+  DestroyVideoRtpSender();
+}
+
+TEST_F(RtpSenderReceiverTest, InjectVideoFrameOnDifferentThread) {
+  auto mock_channel = std::make_unique<MockVideoMediaSendChannel>(
+      VideoOptions(), network_thread_.get());
+  MockVideoMediaSendChannel* mock_channel_ptr = mock_channel.get();
+  video_media_send_channel_ = std::move(mock_channel);
+
+  CreateVideoRtpSenderWithNoTrack();
+
+  auto injector =
+      video_rtp_sender_->CreateEncodedVideoFrameInjector(nullptr, nullptr);
+  ASSERT_TRUE(injector);
+
+  mock_channel_ptr->AddSendStream(StreamParams::CreateLegacy(kVideoSsrc));
+  SetSsrc(kVideoSsrc, *video_rtp_sender_);
+  ASSERT_TRUE(mock_channel_ptr->last_encoder_factory_override_);
+
+  class MockEncodedImageCallback : public EncodedImageCallback {
+   public:
+    MOCK_METHOD(Result,
+                OnEncodedImage,
+                (const EncodedImage&, const CodecSpecificInfo*),
+                (override));
+    MOCK_METHOD(void, OnFrameDropped, (uint32_t, int, bool), (override));
+  };
+  ::testing::NiceMock<MockEncodedImageCallback> image_callback;
+  ON_CALL(image_callback, OnEncodedImage)
+      .WillByDefault(::testing::Return(
+          EncodedImageCallback::Result(EncodedImageCallback::Result::OK)));
+
+  std::unique_ptr<VideoEncoder> encoder;
+  worker_thread_->BlockingCall([&] {
+    encoder = mock_channel_ptr->last_encoder_factory_override_->Create(
+        env_, SdpVideoFormat("VP8"));
+    VideoCodec codec_settings;
+    codec_settings.codecType = kVideoCodecVP8;
+    encoder->InitEncode(
+        &codec_settings,
+        VideoEncoder::Settings(VideoEncoder::Capabilities(false), 1, 1000));
+    encoder->RegisterEncodeCompleteCallback(&image_callback);
+  });
+
+  auto frame =
+      std::make_unique<::testing::NiceMock<MockTransformableVideoFrame>>();
+  VideoFrameMetadata metadata;
+  metadata.SetWidth(640);
+  metadata.SetHeight(480);
+  ON_CALL(*frame, Metadata).WillByDefault(::testing::Return(metadata));
+  static const uint8_t kPayloadData[] = {1, 2, 3, 4};
+  ON_CALL(*frame, GetData)
+      .WillByDefault(::testing::Return(std::span<const uint8_t>(kPayloadData)));
+  ON_CALL(*frame, GetRtpTimestampInfo)
+      .WillByDefault(::testing::Return(RtpTimestampWithoutOffset{12345}));
+  ON_CALL(*frame, IsKeyFrame).WillByDefault(::testing::Return(true));
+
+  std::unique_ptr<Thread> injection_thread = Thread::Create();
+  injection_thread->Start();
+
+  // run InjectFrame and Release concurrently to test thread safety
+  injection_thread->PostTask([&] { injector->InjectFrame(std::move(frame)); });
+  worker_thread_->PostTask([&] {
+    encoder->Release();
+    encoder = nullptr;
+  });
+
+  injection_thread->Stop();
+  worker_thread_->BlockingCall([] {});
+
+  DestroyVideoRtpSender();
+}
+
+TEST_F(RtpSenderReceiverTest, CreateVideoFrameInjectorInvalidStates) {
+  CreateVideoRtpSender();
+
+  // 1. Cannot create injector on a stopped sender
+  video_rtp_sender_->Stop();
+  EXPECT_FALSE(
+      video_rtp_sender_->CreateEncodedVideoFrameInjector(nullptr, nullptr));
+
+  DestroyVideoRtpSender();
+  CreateVideoRtpSenderWithNoTrack();
+
+  // 2. Cannot create injector if one is already active.
+  auto injector =
+      video_rtp_sender_->CreateEncodedVideoFrameInjector(nullptr, nullptr);
+  ASSERT_TRUE(injector);
+  EXPECT_FALSE(
+      video_rtp_sender_->CreateEncodedVideoFrameInjector(nullptr, nullptr));
+
+  DestroyVideoRtpSender();
+}
+
+TEST_F(RtpSenderReceiverTest, CreateVideoFrameInjectorTrackPresent) {
+  CreateVideoRtpSender();
+
+  // Cannot create injector if a track is already present on the sender
+  EXPECT_FALSE(
+      video_rtp_sender_->CreateEncodedVideoFrameInjector(nullptr, nullptr));
+
+  DestroyVideoRtpSender();
+}
+
+TEST_F(RtpSenderReceiverTest, SetTrackClearsVideoFrameInjector) {
+  CreateVideoRtpSenderWithNoTrack();
+
+  auto injector =
+      video_rtp_sender_->CreateEncodedVideoFrameInjector(nullptr, nullptr);
+  ASSERT_TRUE(injector);
+
+  // Attach a track, which should clear the frame injector
+  scoped_refptr<VideoTrackInterface> other_track = CreateVideoTrack(false);
+  video_rtp_sender_->SetTrack(other_track.get());
+
+  // Verify the frame injector is cleared by ensuring we can create a new one
+  // after clearing the track
+  video_rtp_sender_->SetTrack(nullptr);
+  auto injector3 =
+      video_rtp_sender_->CreateEncodedVideoFrameInjector(nullptr, nullptr);
+  EXPECT_TRUE(injector3);
+
+  DestroyVideoRtpSender();
+}
+
+TEST_F(RtpSenderReceiverTest, SetSsrcPropagatesEncoderFactory) {
+  auto mock_channel = std::make_unique<MockVideoMediaSendChannel>(
+      VideoOptions(), network_thread_.get());
+  MockVideoMediaSendChannel* mock_channel_ptr = mock_channel.get();
+  video_media_send_channel_ = std::move(mock_channel);
+
+  CreateVideoRtpSenderWithNoTrack();
+
+  auto injector =
+      video_rtp_sender_->CreateEncodedVideoFrameInjector(nullptr, nullptr);
+  ASSERT_TRUE(injector);
+
+  mock_channel_ptr->AddSendStream(StreamParams::CreateLegacy(kVideoSsrc));
+  SetSsrc(kVideoSsrc, *video_rtp_sender_);
+
+  EXPECT_TRUE(mock_channel_ptr->last_encoder_factory_override_);
+
+  DestroyVideoRtpSender();
+}
+
+TEST_F(RtpSenderReceiverTest, ClearVideoFrameInjectorResetsEncoderFactory) {
+  auto mock_channel = std::make_unique<MockVideoMediaSendChannel>(
+      VideoOptions(), network_thread_.get());
+  MockVideoMediaSendChannel* mock_channel_ptr = mock_channel.get();
+  video_media_send_channel_ = std::move(mock_channel);
+
+  CreateVideoRtpSenderWithNoTrack();
+
+  auto injector =
+      video_rtp_sender_->CreateEncodedVideoFrameInjector(nullptr, nullptr);
+  ASSERT_TRUE(injector);
+
+  mock_channel_ptr->AddSendStream(StreamParams::CreateLegacy(kVideoSsrc));
+  SetSsrc(kVideoSsrc, *video_rtp_sender_);
+  EXPECT_TRUE(mock_channel_ptr->last_encoder_factory_override_);
+
+  scoped_refptr<VideoTrackInterface> other_track = CreateVideoTrack(false);
+  video_rtp_sender_->SetTrack(other_track.get());
+
+  EXPECT_TRUE(mock_channel_ptr->reset_encoder_factory_called_);
+  EXPECT_FALSE(mock_channel_ptr->last_encoder_factory_override_);
+
+  DestroyVideoRtpSender();
+}
+
+TEST_F(RtpSenderReceiverTest,
+       CreateVideoFrameInjectorAfterSsrcPropagatesEncoderFactory) {
+  auto mock_channel = std::make_unique<MockVideoMediaSendChannel>(
+      VideoOptions(), network_thread_.get());
+  MockVideoMediaSendChannel* mock_channel_ptr = mock_channel.get();
+  video_media_send_channel_ = std::move(mock_channel);
+
+  CreateVideoRtpSenderWithNoTrack();
+
+  mock_channel_ptr->AddSendStream(StreamParams::CreateLegacy(kVideoSsrc));
+  SetSsrc(kVideoSsrc, *video_rtp_sender_);
+
+  auto injector =
+      video_rtp_sender_->CreateEncodedVideoFrameInjector(nullptr, nullptr);
+  ASSERT_TRUE(injector);
+
+  EXPECT_TRUE(mock_channel_ptr->last_encoder_factory_override_);
+
+  DestroyVideoRtpSender();
+}
+
+TEST_F(RtpSenderReceiverTest, CreateAudioFrameInjector) {
+  CreateAudioRtpSenderWithNoTrack();
+
+  int32_t last_allocated_bitrate = 0;
+  TargetBitrateCallback bitrate_callback =
+      [&last_allocated_bitrate](int32_t allocated_bitrate) {
+        last_allocated_bitrate = allocated_bitrate;
+      };
+
+  auto injector = audio_rtp_sender_->CreateEncodedAudioFrameInjector(
+      std::move(bitrate_callback));
+  ASSERT_TRUE(injector);
+
+  // When frame injector is active, public track API returns nullptr.
+  EXPECT_FALSE(audio_rtp_sender_->track());
+
+  // Test callback routes correctly.
+  auto* injector_impl = static_cast<EncodedAudioFrameInjector*>(injector.get());
+  injector_impl->InvokeBitrateInfoCallback(12345);
+  EXPECT_EQ(12345, last_allocated_bitrate);
+
+  DestroyAudioRtpSender();
+}
+
+TEST_F(RtpSenderReceiverTest, ProxyAudioEncoderInvokesBitrateCallback) {
+  CreateAudioRtpSenderWithNoTrack();
+
+  std::atomic<int32_t> last_allocated_bitrate = 0;
+  TargetBitrateCallback bitrate_callback =
+      [&last_allocated_bitrate](int32_t allocated_bitrate) {
+        last_allocated_bitrate = allocated_bitrate;
+      };
+
+  auto injector = audio_rtp_sender_->CreateEncodedAudioFrameInjector(
+      std::move(bitrate_callback));
+  ASSERT_TRUE(injector);
+
+  auto* injector_impl = static_cast<EncodedAudioFrameInjector*>(injector.get());
+  auto encoder_factory = injector_impl->CreateEncoderFactory();
+  ASSERT_TRUE(encoder_factory);
+  auto encoder =
+      encoder_factory->Create(env_, SdpAudioFormat("opus", 48000, 2), {});
+  ASSERT_TRUE(encoder);
+
+  // Verify that the callback is invoked no matter which method is called on the
+  // proxy encoder, including when called from different threads.
+  encoder->OnReceivedTargetAudioBitrate(32000);
+  EXPECT_EQ(32000, last_allocated_bitrate.load());
+
+  BitrateAllocationUpdate update;
+  update.target_bitrate = DataRate::BitsPerSec(64000);
+  encoder->OnReceivedUplinkAllocation(update);
+  EXPECT_EQ(64000, last_allocated_bitrate.load());
+
+  worker_thread_->BlockingCall(
+      [&] { encoder->OnReceivedTargetAudioBitrate(48000); });
+  EXPECT_EQ(48000, last_allocated_bitrate.load());
+
+  worker_thread_->BlockingCall([&] {
+    BitrateAllocationUpdate worker_update;
+    worker_update.target_bitrate = DataRate::BitsPerSec(96000);
+    encoder->OnReceivedUplinkAllocation(worker_update);
+  });
+  EXPECT_EQ(96000, last_allocated_bitrate.load());
+
+  network_thread_->BlockingCall(
+      [&] { encoder->OnReceivedTargetAudioBitrate(50000); });
+  EXPECT_EQ(50000, last_allocated_bitrate.load());
+
+  network_thread_->BlockingCall([&] {
+    BitrateAllocationUpdate network_update;
+    network_update.target_bitrate = DataRate::BitsPerSec(100000);
+    encoder->OnReceivedUplinkAllocation(network_update);
+  });
+  EXPECT_EQ(100000, last_allocated_bitrate.load());
+
+  DestroyAudioRtpSender();
+}
+
+TEST_F(RtpSenderReceiverTest, CreateAudioFrameInjectorInvalidStates) {
+  CreateAudioRtpSender();
+
+  // 1. Cannot create injector on a stopped sender
+  audio_rtp_sender_->Stop();
+  EXPECT_FALSE(audio_rtp_sender_->CreateEncodedAudioFrameInjector(nullptr));
+
+  DestroyAudioRtpSender();
+  CreateAudioRtpSenderWithNoTrack();
+
+  // 2. Cannot create injector if one is already active.
+  auto injector = audio_rtp_sender_->CreateEncodedAudioFrameInjector(nullptr);
+  ASSERT_TRUE(injector);
+  EXPECT_FALSE(audio_rtp_sender_->CreateEncodedAudioFrameInjector(nullptr));
+
+  DestroyAudioRtpSender();
+}
+
+TEST_F(RtpSenderReceiverTest, CreateAudioFrameInjectorTrackPresent) {
+  CreateAudioRtpSender();
+
+  // Cannot create injector if a track is already present on the sender
+  EXPECT_FALSE(audio_rtp_sender_->CreateEncodedAudioFrameInjector(nullptr));
+
+  DestroyAudioRtpSender();
+}
+
+TEST_F(RtpSenderReceiverTest, SetTrackClearsAudioFrameInjector) {
+  CreateAudioRtpSenderWithNoTrack();
+
+  auto injector = audio_rtp_sender_->CreateEncodedAudioFrameInjector(nullptr);
+  ASSERT_TRUE(injector);
+
+  // Attach a track, which should clear the frame injector
+  scoped_refptr<AudioTrackInterface> other_track =
+      AudioTrack::Create(kAudioTrackId, nullptr);
+  audio_rtp_sender_->SetTrack(other_track.get());
+
+  // Verify the frame injector is cleared by ensuring we can create a new one
+  // after clearing the track
+  audio_rtp_sender_->SetTrack(nullptr);
+  auto injector3 = audio_rtp_sender_->CreateEncodedAudioFrameInjector(nullptr);
+  EXPECT_TRUE(injector3);
+
+  DestroyAudioRtpSender();
+}
+
+TEST_F(RtpSenderReceiverTest, SetSsrcPropagatesAudioEncoderFactory) {
+  auto mock_channel = std::make_unique<MockVoiceMediaSendChannel>(
+      AudioOptions(), network_thread_.get());
+  MockVoiceMediaSendChannel* mock_channel_ptr = mock_channel.get();
+  voice_media_send_channel_ = std::move(mock_channel);
+
+  CreateAudioRtpSenderWithNoTrack();
+
+  auto injector = audio_rtp_sender_->CreateEncodedAudioFrameInjector(nullptr);
+  ASSERT_TRUE(injector);
+
+  mock_channel_ptr->AddSendStream(StreamParams::CreateLegacy(kAudioSsrc));
+  SetSsrc(kAudioSsrc, *audio_rtp_sender_);
+
+  EXPECT_TRUE(mock_channel_ptr->last_encoder_factory_override_);
+
+  DestroyAudioRtpSender();
+}
+
+TEST_F(RtpSenderReceiverTest,
+       ClearAudioFrameInjectorResetsAudioEncoderFactory) {
+  auto mock_channel = std::make_unique<MockVoiceMediaSendChannel>(
+      AudioOptions(), network_thread_.get());
+  MockVoiceMediaSendChannel* mock_channel_ptr = mock_channel.get();
+  voice_media_send_channel_ = std::move(mock_channel);
+
+  CreateAudioRtpSenderWithNoTrack();
+
+  auto injector = audio_rtp_sender_->CreateEncodedAudioFrameInjector(nullptr);
+  ASSERT_TRUE(injector);
+
+  mock_channel_ptr->AddSendStream(StreamParams::CreateLegacy(kAudioSsrc));
+  SetSsrc(kAudioSsrc, *audio_rtp_sender_);
+  EXPECT_TRUE(mock_channel_ptr->last_encoder_factory_override_);
+
+  scoped_refptr<AudioTrackInterface> other_track =
+      AudioTrack::Create(kAudioTrackId, nullptr);
+  audio_rtp_sender_->SetTrack(other_track.get());
+
+  EXPECT_TRUE(mock_channel_ptr->reset_encoder_factory_called_);
+  EXPECT_FALSE(mock_channel_ptr->last_encoder_factory_override_);
+
+  DestroyAudioRtpSender();
+}
+
+TEST_F(RtpSenderReceiverTest,
+       CreateAudioFrameInjectorAfterSsrcPropagatesAudioEncoderFactory) {
+  auto mock_channel = std::make_unique<MockVoiceMediaSendChannel>(
+      AudioOptions(), network_thread_.get());
+  MockVoiceMediaSendChannel* mock_channel_ptr = mock_channel.get();
+  voice_media_send_channel_ = std::move(mock_channel);
+
+  CreateAudioRtpSenderWithNoTrack();
+
+  mock_channel_ptr->AddSendStream(StreamParams::CreateLegacy(kAudioSsrc));
+  SetSsrc(kAudioSsrc, *audio_rtp_sender_);
+
+  auto injector = audio_rtp_sender_->CreateEncodedAudioFrameInjector(nullptr);
+  ASSERT_TRUE(injector);
+
+  EXPECT_TRUE(mock_channel_ptr->last_encoder_factory_override_);
+
+  DestroyAudioRtpSender();
+}
+
 TEST_F(RtpSenderReceiverTest, VideoSenderCanSetParametersAsync) {
   CreateVideoRtpSender();
 
@@ -1306,7 +1829,7 @@ TEST_F(RtpSenderReceiverTest, VideoSenderInitParametersMovedAfterNegotiation) {
     video_rtp_sender_->SetMediaChannel(
         video_media_send_channel()->AsVideoSendChannel());
   });
-  SetSsrc(kVideoSsrcSimulcast, *video_rtp_sender_);
+  SetSsrc(kVideoSsrcSimulcast, *video_rtp_sender_, /*layer_count=*/2);
 
   params = video_rtp_sender_->GetParameters();
   ASSERT_EQ(2u, params.encodings.size());
@@ -1352,7 +1875,7 @@ TEST_F(RtpSenderReceiverTest,
     video_rtp_sender_->SetMediaChannel(
         video_media_send_channel()->AsVideoSendChannel());
   });
-  SetSsrc(kVideoSsrcSimulcast, *video_rtp_sender_);
+  SetSsrc(kVideoSsrcSimulcast, *video_rtp_sender_, /*layer_count=*/2);
 
   params = video_rtp_sender_->GetParameters();
   ASSERT_EQ(2u, params.encodings.size());
@@ -1361,69 +1884,197 @@ TEST_F(RtpSenderReceiverTest,
   DestroyVideoRtpSender();
 }
 
-#if GTEST_HAS_DEATH_TEST && !defined(WEBRTC_ANDROID)
-TEST(RtpSenderReceiverDeathTest,
-     VideoSenderManualRemoveSimulcastFailsDeathTest) {
-  test::RunLoop run_loop;
-  Environment env = CreateTestEnvironment();
-  // This test uses a single thread for all of signaling, worker and network.
-  Thread* thread = Thread::Current();
+// Simulates SDP munging that removes simulcast: the sender was configured with
+// more encodings than the local description ends up describing. The local
+// description is authoritative, so the surplus layers are dropped.
+TEST_F(RtpSenderReceiverTest,
+       VideoSenderManualRemoveSimulcastDropsSurplusLayers) {
+  AddVideoTrack(/*is_screencast=*/false);
 
-  auto media_engine = std::make_unique<FakeMediaEngine>();
-  FakeCall fake_call(env, thread, thread);
-
-  std::unique_ptr<VideoBitrateAllocatorFactory>
-      video_bitrate_allocator_factory =
-          CreateBuiltinVideoBitrateAllocatorFactory();
-  auto video_media_send_channel = media_engine->video().CreateSendChannel(
-      env, &fake_call, MediaConfig(), VideoOptions(), CryptoOptions(),
-      video_bitrate_allocator_factory.get(), nullptr, nullptr);
-
-  scoped_refptr<MediaStreamInterface> local_stream =
-      MediaStream::Create(kStreamId1);
-  scoped_refptr<VideoTrackInterface> video_track = VideoTrack::Create(
-      kVideoTrackId, FakeVideoTrackSource::Create(/*is_screencast=*/false),
-      thread);
-  EXPECT_TRUE(local_stream->AddTrack(video_track));
-
-  std::unique_ptr<MockSetStreamsObserver> set_streams_observer =
-      std::make_unique<MockSetStreamsObserver>();
-  auto video_rtp_sender = VideoRtpSender::Create(
-      env, thread, thread, video_track->id(), set_streams_observer.get(),
+  MockSetStreamsObserver set_streams_observer;
+  video_rtp_sender_ = VideoRtpSender::Create(
+      CreateTestEnvironment(), signaling_thread_, worker_thread_.get(),
+      video_track_->id(), &set_streams_observer,
       /*enable_sframe_at_owner=*/nullptr, nullptr,
       /*init_send_encodings=*/{}, /*simulcast_rejected=*/false,
       /*initial_simulcast_layers=*/{});
-
-  ASSERT_TRUE(video_rtp_sender->SetTrack(video_track.get()));
-  EXPECT_CALL(*set_streams_observer, OnSetStreams());
-  video_rtp_sender->SetStreams({local_stream->id()});
+  ASSERT_TRUE(video_rtp_sender_->SetTrack(video_track_.get()));
+  EXPECT_CALL(set_streams_observer, OnSetStreams());
+  video_rtp_sender_->SetStreams({local_stream_->id()});
 
   std::vector<RtpEncodingParameters> init_encodings(2);
   init_encodings[0].max_bitrate_bps = 60000;
   init_encodings[1].max_bitrate_bps = 120000;
-  video_rtp_sender->set_init_send_encodings(init_encodings);
+  video_rtp_sender_->set_init_send_encodings(init_encodings);
 
-  RtpParameters params = video_rtp_sender->GetParameters();
+  RtpParameters params = video_rtp_sender_->GetParameters();
   ASSERT_EQ(2u, params.encodings.size());
+
+  // Simulate the setLocalDescription call. The media channel only knows about
+  // the single, non-simulcast stream that was negotiated.
+  worker_thread_->BlockingCall([&] {
+    video_rtp_sender_->SetMediaChannel(
+        video_media_send_channel()->AsVideoSendChannel());
+  });
+  SetSsrc(kVideoSsrc, *video_rtp_sender_);
+
+  params = video_rtp_sender_->GetParameters();
+  ASSERT_EQ(1u, params.encodings.size());
   EXPECT_EQ(params.encodings[0].max_bitrate_bps, 60000);
 
-  // Simulate the setLocalDescription call as if the user used SDP munging
-  // to disable simulcast.
-  StreamParams stream_params = StreamParams::CreateLegacy(kVideoSsrc);
-  video_media_send_channel->AddSendStream(stream_params);
-
-  video_rtp_sender->SetMediaChannel(
-      video_media_send_channel->AsVideoSendChannel());
-  EXPECT_DEATH(
-      {
-        ScopedOperationsBatcher worker_tasks(thread);
-        worker_tasks.AddWithFinalizer(
-            video_rtp_sender->SetSsrcTask(kVideoSsrcSimulcast));
-      },
-      "");
-  video_rtp_sender->Stop();
+  DestroyVideoRtpSender();
 }
-#endif
+
+// The layer count from the local description is reconciled with the encodings
+// the application asked for on the signaling thread, before the worker thread
+// task that configures the media channel runs.
+TEST_F(RtpSenderReceiverTest, SurplusLayersAreDroppedOnTheSignalingThread) {
+  AddVideoTrack(/*is_screencast=*/false);
+
+  MockSetStreamsObserver set_streams_observer;
+  video_rtp_sender_ = VideoRtpSender::Create(
+      CreateTestEnvironment(), signaling_thread_, worker_thread_.get(),
+      video_track_->id(), &set_streams_observer,
+      /*enable_sframe_at_owner=*/nullptr, nullptr,
+      /*init_send_encodings=*/{}, /*simulcast_rejected=*/false,
+      /*initial_simulcast_layers=*/{});
+  ASSERT_TRUE(video_rtp_sender_->SetTrack(video_track_.get()));
+  EXPECT_CALL(set_streams_observer, OnSetStreams());
+  video_rtp_sender_->SetStreams({local_stream_->id()});
+
+  std::vector<RtpEncodingParameters> init_encodings(2);
+  init_encodings[0].max_bitrate_bps = 60000;
+  init_encodings[1].max_bitrate_bps = 120000;
+  video_rtp_sender_->set_init_send_encodings(init_encodings);
+
+  worker_thread_->BlockingCall([&] {
+    video_rtp_sender_->SetMediaChannel(
+        video_media_send_channel()->AsVideoSendChannel());
+  });
+
+  {
+    ScopedOperationsBatcher worker_tasks(worker_thread_.get());
+    ScopedOperationsBatcher::BatchTaskWithFinalizer task =
+        video_rtp_sender_->SetSsrcTask(kVideoSsrc, /*layer_count=*/1);
+    EXPECT_EQ(1u, video_rtp_sender_->init_send_encodings().size());
+    worker_tasks.AddWithFinalizer(std::move(task));
+  }
+
+  RtpParameters params = video_rtp_sender_->GetParameters();
+  ASSERT_EQ(1u, params.encodings.size());
+  EXPECT_EQ(params.encodings[0].max_bitrate_bps, 60000);
+
+  DestroyVideoRtpSender();
+}
+
+// The media channel has no send stream for the ssrc the sender is attached to.
+// This is equivalent to attaching to ssrc 0; the initial parameters are dropped
+// and no attempt is made to configure the channel.
+TEST_F(RtpSenderReceiverTest, VideoSenderWithSsrcUnknownToTheMediaChannel) {
+  AddVideoTrack(/*is_screencast=*/false);
+
+  MockSetStreamsObserver set_streams_observer;
+  video_rtp_sender_ = VideoRtpSender::Create(
+      CreateTestEnvironment(), signaling_thread_, worker_thread_.get(),
+      video_track_->id(), &set_streams_observer,
+      /*enable_sframe_at_owner=*/nullptr, nullptr,
+      /*init_send_encodings=*/{}, /*simulcast_rejected=*/false,
+      /*initial_simulcast_layers=*/{});
+  ASSERT_TRUE(video_rtp_sender_->SetTrack(video_track_.get()));
+  EXPECT_CALL(set_streams_observer, OnSetStreams());
+  video_rtp_sender_->SetStreams({local_stream_->id()});
+
+  std::vector<RtpEncodingParameters> init_encodings(2);
+  init_encodings[0].max_bitrate_bps = 60000;
+  init_encodings[1].max_bitrate_bps = 120000;
+  video_rtp_sender_->set_init_send_encodings(init_encodings);
+
+  worker_thread_->BlockingCall([&] {
+    video_rtp_sender_->SetMediaChannel(
+        video_media_send_channel()->AsVideoSendChannel());
+  });
+  // No send stream was ever added for `kVideoSsrcSimulcast`.
+  SetSsrc(kVideoSsrcSimulcast, *video_rtp_sender_);
+
+  EXPECT_TRUE(video_rtp_sender_->GetParameters().encodings.empty());
+  EXPECT_TRUE(video_rtp_sender_->init_send_encodings().empty());
+
+  DestroyVideoRtpSender();
+}
+
+// The encodings the application configured before negotiation are kept when
+// the media channel rejects them, so that a later negotiation can apply them.
+TEST_F(RtpSenderReceiverTest, InitParametersSurviveARejectedUpdate) {
+  AddVideoTrack(/*is_screencast=*/false);
+
+  MockSetStreamsObserver set_streams_observer;
+  video_rtp_sender_ = VideoRtpSender::Create(
+      CreateTestEnvironment(), signaling_thread_, worker_thread_.get(),
+      video_track_->id(), &set_streams_observer,
+      /*enable_sframe_at_owner=*/nullptr, nullptr,
+      /*init_send_encodings=*/{}, /*simulcast_rejected=*/false,
+      /*initial_simulcast_layers=*/{});
+  ASSERT_TRUE(video_rtp_sender_->SetTrack(video_track_.get()));
+  EXPECT_CALL(set_streams_observer, OnSetStreams());
+  video_rtp_sender_->SetStreams({local_stream_->id()});
+
+  // A minimum bitrate above the maximum makes the media channel reject the
+  // parameters.
+  std::vector<RtpEncodingParameters> init_encodings(1);
+  init_encodings[0].min_bitrate_bps = 120000;
+  init_encodings[0].max_bitrate_bps = 60000;
+  video_rtp_sender_->set_init_send_encodings(init_encodings);
+
+  worker_thread_->BlockingCall([&] {
+    video_rtp_sender_->SetMediaChannel(
+        video_media_send_channel()->AsVideoSendChannel());
+  });
+  SetSsrc(kVideoSsrc, *video_rtp_sender_);
+
+  ASSERT_EQ(1u, video_rtp_sender_->init_send_encodings().size());
+  EXPECT_EQ(video_rtp_sender_->init_send_encodings()[0].max_bitrate_bps, 60000);
+
+  DestroyVideoRtpSender();
+}
+
+// A degradation preference that the application configured before negotiation
+// is kept when there is no send stream to apply it to, so that it still takes
+// effect once the sender is attached to one.
+TEST_F(RtpSenderReceiverTest, DegradationPreferenceSurvivesAMissingSendStream) {
+  AddVideoTrack(/*is_screencast=*/false);
+
+  MockSetStreamsObserver set_streams_observer;
+  video_rtp_sender_ = VideoRtpSender::Create(
+      CreateTestEnvironment(), signaling_thread_, worker_thread_.get(),
+      video_track_->id(), &set_streams_observer,
+      /*enable_sframe_at_owner=*/nullptr, nullptr,
+      /*init_send_encodings=*/{}, /*simulcast_rejected=*/false,
+      /*initial_simulcast_layers=*/{});
+  ASSERT_TRUE(video_rtp_sender_->SetTrack(video_track_.get()));
+  EXPECT_CALL(set_streams_observer, OnSetStreams());
+  video_rtp_sender_->SetStreams({local_stream_->id()});
+
+  RtpParameters params = video_rtp_sender_->GetParameters();
+  params.degradation_preference = DegradationPreference::MAINTAIN_FRAMERATE;
+  ASSERT_TRUE(video_rtp_sender_->SetParameters(params).ok());
+
+  worker_thread_->BlockingCall([&] {
+    video_rtp_sender_->SetMediaChannel(
+        video_media_send_channel()->AsVideoSendChannel());
+  });
+  // No send stream was ever added for `kVideoSsrcSimulcast`, so there is
+  // nothing to apply the preference to.
+  SetSsrc(kVideoSsrcSimulcast, *video_rtp_sender_);
+
+  // The next negotiation attaches the sender to a send stream that the media
+  // channel knows about, which is where the preference takes effect.
+  SetSsrc(kVideoSsrc, *video_rtp_sender_);
+
+  EXPECT_EQ(video_rtp_sender_->GetParameters().degradation_preference,
+            DegradationPreference::MAINTAIN_FRAMERATE);
+
+  DestroyVideoRtpSender();
+}
 
 TEST_F(RtpSenderReceiverTest,
        VideoSenderMustCallGetParametersBeforeSetParametersBeforeNegotiation) {
@@ -1488,6 +2139,132 @@ TEST_F(RtpSenderReceiverTest,
   EXPECT_EQ(RTCErrorType::INVALID_STATE, result->type());
 
   DestroyVideoRtpSender();
+}
+
+// The parameters that are read back after SetParametersAsync() has applied
+// them, are used to populate the cache.
+TEST_F(RtpSenderReceiverTest, SetParametersAsyncPopulatesCachedParameters) {
+  CreateVideoRtpSender();
+
+  RtpParameters params = video_rtp_sender_->GetParameters();
+  ASSERT_EQ(1u, params.encodings.size());
+  params.encodings[0].max_bitrate_bps = 100000;
+  std::optional<RTCError> result;
+  video_rtp_sender_->SetParametersAsync(params, [&](RTCError error) {
+    result = std::move(error);
+    run_loop_.Quit();
+  });
+  run_loop_.Run();
+  ASSERT_TRUE(result.has_value());
+  EXPECT_TRUE(result->ok());
+
+  RtpParameters cached_params;
+  {
+    // The parameters must be served from the cache.
+    RTC_DCHECK_DISALLOW_THREAD_BLOCKING_CALLS();
+    cached_params = video_rtp_sender_->GetParametersInternal();
+  }
+  ASSERT_EQ(1u, cached_params.encodings.size());
+  EXPECT_EQ(cached_params.encodings[0].max_bitrate_bps, 100000);
+
+  DestroyVideoRtpSender();
+}
+
+// The completion of SetParametersAsync() must not overwrite the cache with
+// parameters that are older than the parameters of the media channel. Here the
+// parameters are set again with a blocking call before the completion has run.
+TEST_F(RtpSenderReceiverTest,
+       SetParametersAsyncCompletionDoesNotOverwriteNewerParameters) {
+  CreateVideoRtpSender();
+
+  RtpParameters params = video_rtp_sender_->GetParameters();
+  ASSERT_EQ(1u, params.encodings.size());
+  params.encodings[0].max_bitrate_bps = 100000;
+  std::optional<RTCError> async_result;
+  video_rtp_sender_->SetParametersAsync(
+      params, [&](RTCError error) { async_result = std::move(error); });
+
+  // The worker thread applies the asynchronous operation before this one, but
+  // the completion of the asynchronous operation runs on this thread after
+  // this call returns.
+  params.encodings[0].max_bitrate_bps = 200000;
+  EXPECT_TRUE(video_rtp_sender_->SetParameters(params).ok());
+
+  FlushWorker();
+  ASSERT_TRUE(async_result.has_value());
+  EXPECT_TRUE(async_result->ok());
+
+  RtpParameters channel_params = worker_thread_->BlockingCall([&] {
+    return video_media_send_channel()->GetRtpSendParameters(kVideoSsrc);
+  });
+  ASSERT_EQ(1u, channel_params.encodings.size());
+  EXPECT_EQ(channel_params.encodings[0].max_bitrate_bps, 200000);
+  EXPECT_EQ(video_rtp_sender_->GetParametersInternal(), channel_params);
+  EXPECT_EQ(video_rtp_sender_->GetParameters(), channel_params);
+
+  DestroyVideoRtpSender();
+}
+
+// The completion of SetParametersAsync() must not populate the cache with the
+// parameters of the send stream that the sender was attached to when the
+// operation was started, if the sender has been attached to a different send
+// stream since.
+TEST_F(RtpSenderReceiverTest, SetParametersAsyncCompletionAfterSsrcChange) {
+  CreateVideoRtpSender();
+
+  RtpParameters params = video_rtp_sender_->GetParameters();
+  ASSERT_EQ(1u, params.encodings.size());
+  params.encodings[0].max_bitrate_bps = 100000;
+  std::optional<RTCError> async_result;
+  video_rtp_sender_->SetParametersAsync(
+      params, [&](RTCError error) { async_result = std::move(error); });
+
+  SetSsrc(kVideoSsrc2, *video_rtp_sender_);
+
+  FlushWorker();
+  ASSERT_TRUE(async_result.has_value());
+  EXPECT_TRUE(async_result->ok());
+
+  RtpParameters channel_params = worker_thread_->BlockingCall([&] {
+    return video_media_send_channel()->GetRtpSendParameters(kVideoSsrc2);
+  });
+  ASSERT_EQ(1u, channel_params.encodings.size());
+  EXPECT_EQ(channel_params.encodings[0].ssrc, kVideoSsrc2);
+  EXPECT_EQ(video_rtp_sender_->GetParametersInternal(), channel_params);
+  EXPECT_EQ(video_rtp_sender_->GetParameters(), channel_params);
+
+  DestroyVideoRtpSender();
+}
+
+// The parameters are read back when the sender is attached to a send stream,
+// also when there are no init parameters to apply.
+TEST_F(RtpSenderReceiverTest, SetSsrcPopulatesCachedParameters) {
+  CreateVideoRtpSender();
+  // The init parameters were applied to `kVideoSsrc`.
+  SetSsrc(kVideoSsrc2, *video_rtp_sender_);
+  ExpectParametersFromCache(*video_rtp_sender_, video_media_send_channel(),
+                            kVideoSsrc2);
+  DestroyVideoRtpSender();
+}
+
+// The parameters are read back after SetVideoSend(), which can change them.
+TEST_F(RtpSenderReceiverTest,
+       VideoSenderContentHintChangePopulatesCachedParameters) {
+  CreateVideoRtpSender();
+  video_track_->set_content_hint(VideoTrackInterface::ContentHint::kDetailed);
+  ExpectParametersFromCache(*video_rtp_sender_, video_media_send_channel(),
+                            kVideoSsrc);
+  DestroyVideoRtpSender();
+}
+
+// The parameters are read back after SetAudioSend().
+TEST_F(RtpSenderReceiverTest,
+       AudioSenderTrackEnabledChangePopulatesCachedParameters) {
+  CreateAudioRtpSender();
+  audio_track_->set_enabled(false);
+  ExpectParametersFromCache(*audio_rtp_sender_, voice_media_send_channel(),
+                            kAudioSsrc);
+  DestroyAudioRtpSender();
 }
 
 TEST_F(RtpSenderReceiverTest, VideoSenderDetectTransactionIdModification) {
@@ -2127,18 +2904,16 @@ INSTANTIATE_TEST_SUITE_P(
 
 TEST_F(RtpSenderReceiverTest, AudioSenderCreateSframeEncryptorInvokesCallback) {
   bool callback_called = false;
-  worker_thread_->BlockingCall([&]() {
-    audio_rtp_sender_ = AudioRtpSender::Create(
-        CreateTestEnvironment(), signaling_thread_, worker_thread_.get(),
-        /*id=*/"", nullptr, nullptr,
-        [&callback_called]() -> RTCError {
-          callback_called = true;
-          return RTCError::OK();
-        },
-        nullptr);
-  });
+  audio_rtp_sender_ = AudioRtpSender::Create(
+      CreateTestEnvironment(), signaling_thread_, worker_thread_.get(),
+      /*id=*/"", nullptr, nullptr,
+      [&callback_called]() -> RTCError {
+        callback_called = true;
+        return RTCError::OK();
+      },
+      nullptr);
 
-  SframeEncryptorInit options{SframeMode::kPerFrame,
+  SframeEncryptorInit options{SframeMode::kPerPacket,
                               SframeCipherSuite::kAes128GcmSha256_128};
   audio_rtp_sender_->CreateSframeEncryptorOrError(options);
   EXPECT_TRUE(callback_called);
@@ -2146,17 +2921,15 @@ TEST_F(RtpSenderReceiverTest, AudioSenderCreateSframeEncryptorInvokesCallback) {
 
 TEST_F(RtpSenderReceiverTest, VideoSenderCreateSframeEncryptorInvokesCallback) {
   bool callback_called = false;
-  worker_thread_->BlockingCall([&]() {
-    video_rtp_sender_ = VideoRtpSender::Create(
-        CreateTestEnvironment(), signaling_thread_, worker_thread_.get(),
-        /*id=*/"", nullptr,
-        [&callback_called]() -> RTCError {
-          callback_called = true;
-          return RTCError::OK();
-        },
-        nullptr, /*init_send_encodings=*/{},
-        /*simulcast_rejected=*/false, /*initial_simulcast_layers=*/{});
-  });
+  video_rtp_sender_ = VideoRtpSender::Create(
+      CreateTestEnvironment(), signaling_thread_, worker_thread_.get(),
+      /*id=*/"", nullptr,
+      [&callback_called]() -> RTCError {
+        callback_called = true;
+        return RTCError::OK();
+      },
+      nullptr, /*init_send_encodings=*/{},
+      /*simulcast_rejected=*/false, /*initial_simulcast_layers=*/{});
 
   SframeEncryptorInit options{SframeMode::kPerFrame,
                               SframeCipherSuite::kAes128GcmSha256_128};
@@ -2166,16 +2939,14 @@ TEST_F(RtpSenderReceiverTest, VideoSenderCreateSframeEncryptorInvokesCallback) {
 
 TEST_F(RtpSenderReceiverTest,
        SenderCreateSframeEncryptorPropagatesCallbackError) {
-  worker_thread_->BlockingCall([&]() {
-    audio_rtp_sender_ = AudioRtpSender::Create(
-        CreateTestEnvironment(), signaling_thread_, worker_thread_.get(),
-        /*id=*/"", nullptr, nullptr,
-        []() -> RTCError {
-          return RTCError(RTCErrorType::UNSUPPORTED_OPERATION,
-                          "Rejected for testing");
-        },
-        nullptr);
-  });
+  audio_rtp_sender_ = AudioRtpSender::Create(
+      CreateTestEnvironment(), signaling_thread_, worker_thread_.get(),
+      /*id=*/"", nullptr, nullptr,
+      []() -> RTCError {
+        return RTCError(RTCErrorType::UNSUPPORTED_OPERATION,
+                        "Rejected for testing");
+      },
+      nullptr);
 
   SframeEncryptorInit options{SframeMode::kPerFrame,
                               SframeCipherSuite::kAes128GcmSha256_128};
@@ -2187,18 +2958,148 @@ TEST_F(RtpSenderReceiverTest,
 
 TEST_F(RtpSenderReceiverTest,
        SenderCreateSframeEncryptorFailsWithNullCallback) {
-  worker_thread_->BlockingCall([&]() {
-    audio_rtp_sender_ = AudioRtpSender::Create(
-        CreateTestEnvironment(), signaling_thread_, worker_thread_.get(),
-        /*id=*/"", nullptr, nullptr,
-        /*enable_sframe_at_owner=*/nullptr, nullptr);
-  });
+  audio_rtp_sender_ = AudioRtpSender::Create(
+      CreateTestEnvironment(), signaling_thread_, worker_thread_.get(),
+      /*id=*/"", nullptr, nullptr,
+      /*enable_sframe_at_owner=*/nullptr, nullptr);
 
   SframeEncryptorInit options{SframeMode::kPerFrame,
                               SframeCipherSuite::kAes128GcmSha256_128};
   auto result = audio_rtp_sender_->CreateSframeEncryptorOrError(options);
   EXPECT_FALSE(result.ok());
   EXPECT_EQ(result.error().type(), RTCErrorType::INTERNAL_ERROR);
+}
+
+TEST_F(RtpSenderReceiverTest, SenderCreateSframeEncryptorFailsWhenStopped) {
+  CreateVideoRtpSenderWithSframe();
+  video_rtp_sender_->Stop();
+
+  SframeEncryptorInit options{SframeMode::kPerFrame,
+                              SframeCipherSuite::kAes128GcmSha256_128};
+  auto result = video_rtp_sender_->CreateSframeEncryptorOrError(options);
+  EXPECT_FALSE(result.ok());
+  EXPECT_EQ(result.error().type(), RTCErrorType::INVALID_STATE);
+}
+
+TEST_F(RtpSenderReceiverTest, VideoSenderPushesSframeEncryptorToMediaChannel) {
+  auto mock_channel = std::make_unique<MockVideoMediaSendChannel>(
+      VideoOptions(), network_thread_.get());
+  MockVideoMediaSendChannel* mock_channel_ptr = mock_channel.get();
+  // RtpSenderReceiverTest takes ownership of the channel.
+  video_media_send_channel_ = std::move(mock_channel);
+
+  CreateVideoRtpSenderWithSframe();
+  SetSsrc(kVideoSsrc, *video_rtp_sender_);
+
+  SframeEncryptorInit options{SframeMode::kPerFrame,
+                              SframeCipherSuite::kAes128GcmSha256_128};
+  auto result = video_rtp_sender_->CreateSframeEncryptorOrError(options);
+  ASSERT_TRUE(result.ok());
+  EXPECT_NE(result.value().get(), nullptr);
+  FlushWorker();
+  ASSERT_TRUE(mock_channel_ptr->last_set_sframe_encryption_config_.has_value());
+  EXPECT_NE(mock_channel_ptr->last_set_sframe_encryption_config_->encryptor,
+            nullptr);
+  EXPECT_EQ(mock_channel_ptr->last_set_sframe_encryption_config_->mode,
+            options.mode);
+}
+
+// The application may create the encryptor before the local description has
+// assigned a send SSRC. The encryptor is then handed over right away and
+// pushed again once the SSRC is known.
+TEST_F(RtpSenderReceiverTest, SetSsrcPropagatesSframeEncryptor) {
+  auto mock_channel = std::make_unique<MockVideoMediaSendChannel>(
+      VideoOptions(), network_thread_.get());
+  MockVideoMediaSendChannel* mock_channel_ptr = mock_channel.get();
+  video_media_send_channel_ = std::move(mock_channel);
+
+  CreateVideoRtpSenderWithSframe();
+
+  SframeEncryptorInit options{SframeMode::kPerPacket,
+                              SframeCipherSuite::kAes128GcmSha256_128};
+  auto result = video_rtp_sender_->CreateSframeEncryptorOrError(options);
+  ASSERT_TRUE(result.ok());
+  FlushWorker();
+
+  ASSERT_TRUE(mock_channel_ptr->last_set_sframe_encryption_config_.has_value());
+  scoped_refptr<SframeMediaEncryptorInterface> encryptor =
+      mock_channel_ptr->last_set_sframe_encryption_config_->encryptor;
+  ASSERT_NE(encryptor, nullptr);
+  mock_channel_ptr->last_set_sframe_encryption_config_.reset();
+
+  SetSsrc(kVideoSsrc, *video_rtp_sender_);
+  ASSERT_TRUE(mock_channel_ptr->last_set_sframe_encryption_config_.has_value());
+  EXPECT_EQ(mock_channel_ptr->last_set_sframe_encryption_config_->encryptor,
+            encryptor);
+  EXPECT_EQ(mock_channel_ptr->last_set_sframe_encryption_config_->mode,
+            options.mode);
+}
+
+TEST_F(RtpSenderReceiverTest,
+       SframeEncryptorHandleSharesContextWithMediaThreads) {
+  auto mock_channel = std::make_unique<MockVideoMediaSendChannel>(
+      VideoOptions(), network_thread_.get());
+  MockVideoMediaSendChannel* mock_channel_ptr = mock_channel.get();
+  video_media_send_channel_ = std::move(mock_channel);
+
+  CreateVideoRtpSenderWithSframe();
+  SetSsrc(kVideoSsrc, *video_rtp_sender_);
+
+  SframeEncryptorInit options{SframeMode::kPerFrame,
+                              SframeCipherSuite::kAes128GcmSha256_128};
+  auto result = video_rtp_sender_->CreateSframeEncryptorOrError(options);
+  ASSERT_TRUE(result.ok());
+
+  const std::vector<uint8_t> key_material(16, 0xab);
+  EXPECT_TRUE(
+      result.value()->SetEncryptionKey(/*key_id=*/1, key_material).ok());
+
+  ASSERT_TRUE(mock_channel_ptr->last_set_sframe_encryption_config_.has_value());
+  scoped_refptr<SframeMediaEncryptorInterface> encryptor =
+      mock_channel_ptr->last_set_sframe_encryption_config_->encryptor;
+  ASSERT_NE(encryptor, nullptr);
+  const std::vector<uint8_t> frame = {0x01, 0x02, 0x03};
+  std::vector<uint8_t> encrypted_frame(
+      encryptor->GetMaxCiphertextByteSize(frame.size()));
+  worker_thread_->BlockingCall([&] {
+    EXPECT_TRUE(encryptor
+                    ->Encrypt(frame, /*additional_data=*/{},
+                              std::span<uint8_t>(encrypted_frame))
+                    .ok());
+  });
+  // Video frames are encrypted on the encoder or frame transformer queue, which
+  // is neither the signaling nor the worker thread.
+  TaskQueueForTest encoder_queue("EncoderQueue");
+  encoder_queue.SendTask([&] {
+    EXPECT_TRUE(encryptor->Encrypt(frame, {}, encrypted_frame).ok());
+  });
+}
+
+TEST_F(RtpSenderReceiverTest, ReplacingSframeEncryptorUpdatesConfiguration) {
+  auto mock_channel = std::make_unique<MockVideoMediaSendChannel>(
+      VideoOptions(), network_thread_.get());
+  MockVideoMediaSendChannel* mock_channel_ptr = mock_channel.get();
+  video_media_send_channel_ = std::move(mock_channel);
+  CreateVideoRtpSenderWithSframe();
+  SetSsrc(kVideoSsrc, *video_rtp_sender_);
+
+  scoped_refptr<SframeMediaEncryptorInterface> previous_encryptor;
+  for (SframeMode mode : {SframeMode::kPerFrame, SframeMode::kPerPacket}) {
+    SframeEncryptorInit options{mode, SframeCipherSuite::kAes128GcmSha256_128};
+    RTCErrorOr<scoped_refptr<SframeEncryptorInterface>> result =
+        video_rtp_sender_->CreateSframeEncryptorOrError(options);
+    ASSERT_TRUE(result.ok());
+    FlushWorker();
+
+    ASSERT_TRUE(
+        mock_channel_ptr->last_set_sframe_encryption_config_.has_value());
+    const SframeEncryptionConfig& encryption =
+        *mock_channel_ptr->last_set_sframe_encryption_config_;
+    EXPECT_NE(encryption.encryptor, nullptr);
+    EXPECT_NE(encryption.encryptor, previous_encryptor);
+    EXPECT_EQ(encryption.mode, mode);
+    previous_encryptor = encryption.encryptor;
+  }
 }
 
 TEST_F(RtpSenderReceiverTest,
@@ -2212,7 +3113,7 @@ TEST_F(RtpSenderReceiverTest,
       });
 
   receiver->CreateSframeDecryptorOrError(
-      SframeCipherSuite::kAes128GcmSha256_128);
+      SframeCipherSuite::kAes128GcmSha256_128, [](SframeDecryptError) {});
   EXPECT_TRUE(callback_called);
 }
 
@@ -2227,8 +3128,34 @@ TEST_F(RtpSenderReceiverTest,
       });
 
   receiver->CreateSframeDecryptorOrError(
-      SframeCipherSuite::kAes128GcmSha256_128);
+      SframeCipherSuite::kAes128GcmSha256_128, [](SframeDecryptError) {});
   EXPECT_TRUE(callback_called);
+}
+
+TEST_F(RtpSenderReceiverTest,
+       ReceiverCreateSframeDecryptorAcceptsMoveOnlyErrorCallbackThroughProxy) {
+  bool owner_callback_called = false;
+  scoped_refptr<VideoRtpReceiver> receiver = make_ref_counted<VideoRtpReceiver>(
+      worker_thread_.get(), kVideoTrackId, std::vector<std::string>(),
+      /*enable_sframe_at_owner=*/[&owner_callback_called]() -> RTCError {
+        owner_callback_called = true;
+        return RTCError::OK();
+      });
+  scoped_refptr<RtpReceiverInterface> proxy = RtpReceiverProxy::Create(
+      Thread::Current(), worker_thread_.get(), receiver);
+  auto error_callback = std::make_unique<MockFunction<void()>>();
+  EXPECT_CALL(*error_callback, Call).Times(0);
+
+  RTCErrorOr<scoped_refptr<SframeDecryptorInterface>> result =
+      proxy->CreateSframeDecryptorOrError(
+          SframeCipherSuite::kAes128GcmSha256_128,
+          [error_callback = std::move(error_callback)](SframeDecryptError) {
+            error_callback->Call();
+          });
+
+  EXPECT_TRUE(owner_callback_called);
+  ASSERT_FALSE(result.ok());
+  EXPECT_EQ(result.error().type(), RTCErrorType::UNSUPPORTED_OPERATION);
 }
 
 TEST_F(RtpSenderReceiverTest,
@@ -2240,8 +3167,9 @@ TEST_F(RtpSenderReceiverTest,
                         "Rejected for testing");
       });
 
-  auto result = receiver->CreateSframeDecryptorOrError(
-      SframeCipherSuite::kAes128GcmSha256_128);
+  RTCErrorOr<scoped_refptr<SframeDecryptorInterface>> result =
+      receiver->CreateSframeDecryptorOrError(
+          SframeCipherSuite::kAes128GcmSha256_128, [](SframeDecryptError) {});
   EXPECT_FALSE(result.ok());
   EXPECT_EQ(result.error().type(), RTCErrorType::UNSUPPORTED_OPERATION);
   EXPECT_STREQ(result.error().message(), "Rejected for testing");
@@ -2253,8 +3181,9 @@ TEST_F(RtpSenderReceiverTest,
       worker_thread_.get(), kAudioTrackId, std::vector<std::string>(),
       /*enable_sframe_at_owner=*/nullptr);
 
-  auto result = receiver->CreateSframeDecryptorOrError(
-      SframeCipherSuite::kAes128GcmSha256_128);
+  RTCErrorOr<scoped_refptr<SframeDecryptorInterface>> result =
+      receiver->CreateSframeDecryptorOrError(
+          SframeCipherSuite::kAes128GcmSha256_128, [](SframeDecryptError) {});
   EXPECT_FALSE(result.ok());
   EXPECT_EQ(result.error().type(), RTCErrorType::INTERNAL_ERROR);
 }

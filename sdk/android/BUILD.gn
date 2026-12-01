@@ -45,7 +45,6 @@ if (is_android) {
       ":hwcodecs_java",
       ":java_audio_device_module_java",
       ":libaom_av1_encoder_java",
-      ":libjingle_peerconnection_java",
       ":libjingle_peerconnection_metrics_default_java",
       ":libvpx_vp8_java",
       ":libvpx_vp9_java",
@@ -96,34 +95,13 @@ if (is_android) {
     ]
   }
 
-  # Old target that pulls in everything. This will be going away in the future,
-  # clients should depend on individual video_java etc. targets instead.
-  rtc_android_library("libjingle_peerconnection_java") {
-    sources = [ "src/java/org/webrtc/Empty.java" ]
-
-    deps = [
-      ":audio_api_java",
-      ":base_java",
-      ":camera_java",
-      ":filevideo_java",
-      ":hwcodecs_java",
-      ":java_audio_device_module_java",
-      ":peerconnection_java",
-      ":screencapturer_java",
-      ":surfaceviewrenderer_java",
-      ":video_api_java",
-      ":video_java",
-      "../../rtc_base:base_java",
-    ]
-  }
-
   rtc_android_library("libjingle_peerconnection_metrics_default_java") {
     sources = [ "api/org/webrtc/Metrics.java" ]
 
     deps = [
       ":base_java",
       ":generated_metrics_jni_java",
-      ":libjingle_peerconnection_java",
+      ":peerconnection_java",
       "../../rtc_base:base_java",
       "//third_party/jni_zero:jni_zero_java",
     ]
@@ -195,6 +173,7 @@ if (is_android) {
       "src/java/org/webrtc/Histogram.java",
       "src/java/org/webrtc/JniCommon.java",
       "src/java/org/webrtc/JniHelper.java",
+      "src/java/org/webrtc/NativeLifecycleLock.java",
       "src/java/org/webrtc/RefCountDelegate.java",
       "src/java/org/webrtc/RtcError.java",
       "src/java/org/webrtc/RtcException.java",
@@ -1120,6 +1099,7 @@ if (current_os == "linux" || is_android) {
       ":internal_jni",
       "../../api:sequence_checker",
       "../../rtc_base:checks",
+      "//third_party/abseil-cpp/absl/base:core_headers",
       "//third_party/abseil-cpp/absl/strings:string_view",
       "//third_party/jni_zero",
     ]
@@ -1244,7 +1224,6 @@ if (current_os == "linux" || is_android) {
       "../../rtc_base:logging",
       "../../rtc_base:stringutils",
       "../../rtc_base/synchronization:mutex",
-      "//third_party/abseil-cpp/absl/base:core_headers",
     ]
   }
 
@@ -1756,7 +1735,6 @@ if (is_android) {
         ":filevideo_java",
         ":generated_instrumentationtests_jni_java",
         ":hwcodecs_java",
-        ":libjingle_peerconnection_java",
         ":libjingle_peerconnection_metrics_default_java",
         ":peerconnection_java",
         ":surfaceviewrenderer_java",
@@ -1840,86 +1818,138 @@ if (is_android) {
     ]
   }
 
-  rtc_library("native_unittests") {
-    testonly = true
+  if (rtc_include_tests) {
+    rtc_cc_test("android_network_monitor_unittest") {
+      sources = [ "native_unittests/android_network_monitor_unittest.cc" ]
+      deps = [
+        ":base_jni",
+        ":native_api_jni",
+        "../../api:field_trials",
+        "../../rtc_base:checks",
+        "../../rtc_base:ip_address",
+        "../../rtc_base:network_constants",
+        "../../rtc_base:threading",
+        "../../test:create_test_field_trials",
+        "../../test:run_loop",
+        "../../test:test_support",
+      ]
+    }
 
-    sources = [
-      "native_unittests/android_network_monitor_unittest.cc",
-      "native_unittests/audio_device/audio_device_unittest.cc",
-      "native_unittests/codecs/wrapper_unittest.cc",
-      "native_unittests/java_types_unittest.cc",
-      "native_unittests/peerconnection/peer_connection_factory_unittest.cc",
-      "native_unittests/stacktrace/stacktrace_unittest.cc",
-      "native_unittests/video/video_source_unittest.cc",
-    ]
+    rtc_cc_test("android_audio_device_unittest") {
+      sources =
+          [ "native_unittests/audio_device/android_audio_device_unittest.cc" ]
+      data = [
+        "../../resources/audio_device/audio_short44.pcm",
+        "../../resources/audio_device/audio_short48.pcm",
+      ]
+      deps = [
+        ":audio_device_module_base",
+        ":generated_native_unittests_jni",
+        ":internal_jni",
+        ":native_api_audio_device_module",
+        ":native_api_jni",
+        ":opensles_audio_device_module",
+        "../../api:scoped_refptr",
+        "../../api/audio:audio_device",
+        "../../api/environment",
+        "../../api/environment:environment_factory",
+        "../../api/units:time_delta",
+        "../../modules/audio_device:mock_audio_device",
+        "../../rtc_base:rtc_event",
+        "../../rtc_base/synchronization:mutex",
+        "../../test:create_test_environment",
+        "../../test:fileutils",
+        "../../test:test_support",
+      ]
+    }
 
-    data = [
-      "../../resources/audio_device/audio_short44.pcm",
-      "../../resources/audio_device/audio_short48.pcm",
-    ]
+    rtc_cc_test("wrapper_unittest") {
+      sources = [ "native_unittests/codecs/wrapper_unittest.cc" ]
+      deps = [
+        ":generated_native_unittests_jni",
+        ":native_api_codecs",
+        ":native_api_jni",
+        ":video_jni",
+        "../../api:make_ref_counted",
+        "../../api/environment",
+        "../../api/environment:environment_factory",
+        "../../api/video:video_frame",
+        "../../api/video_codecs:video_codecs_api",
+        "../../media:media_constants",
+        "../../modules/video_coding:video_codec_interface",
+        "../../test:create_test_environment",
+        "../../test:test_support",
+      ]
+    }
 
-    deps = [
-      ":audio_device_module_base",
-      ":base_jni",
-      ":generated_native_unittests_jni",
-      ":internal_jni",
-      ":native_api_audio_device_module",
-      ":native_api_base",
-      ":native_api_codecs",
-      ":native_api_jni",
-      ":native_api_peerconnection",
-      ":native_api_stacktrace",
-      ":native_api_video",
-      ":opensles_audio_device_module",
-      ":peerconnection_jni",
-      ":video_jni",
-      "../../api:create_modular_peer_connection_factory",
-      "../../api:enable_media_with_defaults",
-      "../../api:field_trials",
-      "../../api:field_trials_view",
-      "../../api:make_ref_counted",
-      "../../api:media_stream_interface",
-      "../../api:peer_connection_interface",
-      "../../api:scoped_refptr",
-      "../../api/audio:audio_device",
-      "../../api/environment",
-      "../../api/environment:environment_factory",
-      "../../api/rtc_event_log:rtc_event_log_factory",
-      "../../api/task_queue:default_task_queue_factory",
-      "../../api/units:time_delta",
-      "../../api/video:video_frame",
-      "../../api/video:video_rtp_headers",
-      "../../api/video_codecs:video_codecs_api",
-      "../../media:media_constants",
-      "../../media:media_engine",
-      "../../media:rtc_audio_video",
-      "../../media:rtc_internal_video_codecs",
-      "../../modules/audio_device",
-      "../../modules/audio_device:mock_audio_device",
-      "../../modules/utility",
-      "../../modules/video_coding:video_codec_interface",
-      "../../rtc_base:checks",
-      "../../rtc_base:ip_address",
-      "../../rtc_base:logging",
-      "../../rtc_base:network_constants",
-      "../../rtc_base:null_socket_server",
-      "../../rtc_base:platform_thread",
-      "../../rtc_base:rtc_event",
-      "../../rtc_base:socket_server",
-      "../../rtc_base:stringutils",
-      "../../rtc_base:threading",
-      "../../rtc_base:timeutils",
-      "../../rtc_base/synchronization:mutex",
-      "../../rtc_base/system:inline",
-      "../../test:create_test_environment",
-      "../../test:create_test_field_trials",
-      "../../test:fileutils",
-      "../../test:run_loop",
-      "../../test:test_support",
-      "../../testing/gtest",
-      "//third_party/abseil-cpp/absl/memory",
-      "//third_party/abseil-cpp/absl/strings:string_view",
-    ]
+    rtc_cc_test("java_types_unittest") {
+      sources = [ "native_unittests/java_types_unittest.cc" ]
+      deps = [
+        ":generated_native_unittests_jni",
+        ":native_api_jni",
+        "../../test:test_support",
+      ]
+    }
+
+    rtc_cc_test("android_peer_connection_factory_unittest") {
+      sources = [ "native_unittests/peerconnection/android_peer_connection_factory_unittest.cc" ]
+      deps = [
+        ":generated_native_unittests_jni",
+        ":native_api_audio_device_module",
+        ":native_api_jni",
+        ":native_api_peerconnection",
+        ":peerconnection_jni",
+        ":video_jni",
+        "../../api:create_modular_peer_connection_factory",
+        "../../api:enable_media_with_defaults",
+        "../../api:peer_connection_interface",
+        "../../api:scoped_refptr",
+        "../../api/environment",
+        "../../api/units:time_delta",
+        "../../media:rtc_internal_video_codecs",
+        "../../rtc_base:checks",
+        "../../rtc_base:logging",
+        "../../rtc_base:null_socket_server",
+        "../../rtc_base:rtc_event",
+        "../../rtc_base:socket_server",
+        "../../rtc_base:threading",
+        "../../test:create_test_environment",
+        "../../test:test_support",
+        "//third_party/abseil-cpp/absl/base:nullability",
+      ]
+    }
+
+    rtc_cc_test("stacktrace_unittest") {
+      sources = [ "native_unittests/stacktrace/stacktrace_unittest.cc" ]
+      deps = [
+        ":native_api_stacktrace",
+        "../../api/units:time_delta",
+        "../../rtc_base:logging",
+        "../../rtc_base:platform_thread",
+        "../../rtc_base:rtc_event",
+        "../../rtc_base:stringutils",
+        "../../rtc_base:threading",
+        "../../rtc_base/synchronization:mutex",
+        "../../rtc_base/system:inline",
+        "../../test:test_support",
+        "//third_party/abseil-cpp/absl/strings:string_view",
+      ]
+    }
+
+    rtc_cc_test("video_source_unittest") {
+      sources = [ "native_unittests/video/video_source_unittest.cc" ]
+      deps = [
+        ":generated_native_unittests_jni",
+        ":native_api_jni",
+        ":native_api_video",
+        "../../api:media_stream_interface",
+        "../../api:scoped_refptr",
+        "../../api/video:video_frame",
+        "../../rtc_base:threading",
+        "../../test:create_test_environment",
+        "../../test:test_support",
+      ]
+    }
   }
 
   rtc_android_library("native_unittests_java") {
@@ -1971,18 +2001,21 @@ if (is_android) {
       "tests/src/org/webrtc/GlGenericDrawerTest.java",
       "tests/src/org/webrtc/HardwareVideoEncoderTest.java",
       "tests/src/org/webrtc/IceCandidateTest.java",
+      "tests/src/org/webrtc/NativeLifecycleLockTest.java",
       "tests/src/org/webrtc/RefCountDelegateTest.java",
       "tests/src/org/webrtc/RenderSynchronizerTest.java",
       "tests/src/org/webrtc/ScalingSettingsTest.java",
+      "tests/src/org/webrtc/VideoDecoderWrapperTest.java",
+      "tests/src/org/webrtc/VideoEncoderWrapperTest.java",
       "tests/src/org/webrtc/audio/LowLatencyAudioBufferManagerTest.java",
     ]
 
     deps = [
       ":base_java",
       ":camera_java",
+      ":generated_video_jni_java",
       ":hwcodecs_java",
       ":java_audio_device_module_java",
-      ":libjingle_peerconnection_java",
       ":peerconnection_java",
       ":video_api_java",
       ":video_java",

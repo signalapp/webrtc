@@ -15,7 +15,6 @@
 #include <memory>
 #include <optional>
 #include <span>
-#include <utility>
 #include <vector>
 
 #include "absl/functional/any_invocable.h"
@@ -121,18 +120,7 @@ class VoiceChannelFactoryInterface {
       const CryptoOptions& crypto_options,
       absl::AnyInvocable<void(uint32_t ssrc)> on_first_packet,
       absl::AnyInvocable<void(uint32_t ssrc, const RtpPacketInfos&, Timestamp)
-                             const> on_frame_delivered_callback) {
-    return CreateReceiveChannel(env, call, config, options, crypto_options,
-                                std::move(on_first_packet));
-  }
-  virtual std::unique_ptr<VoiceMediaReceiveChannelInterface>
-  CreateReceiveChannel(
-      const Environment& env,
-      Call* call,
-      const MediaConfig& config,
-      const AudioOptions& options,
-      const CryptoOptions& crypto_options,
-      absl::AnyInvocable<void(uint32_t ssrc)> on_first_packet) = 0;
+                             const> on_frame_delivered_callback) = 0;
 };
 
 // Interface for creating video media channels.
@@ -165,17 +153,7 @@ class VideoChannelFactoryInterface {
       const CryptoOptions& crypto_options,
       absl::AnyInvocable<void(uint32_t ssrc)> on_first_packet,
       absl::AnyInvocable<void(uint32_t ssrc, const RtpPacketInfos&, Timestamp)
-                             const> on_frame_delivered_callback) {
-    return CreateReceiveChannel(env, call, config, crypto_options,
-                                std::move(on_first_packet));
-  }
-  virtual std::unique_ptr<VideoMediaReceiveChannelInterface>
-  CreateReceiveChannel(
-      const Environment& env,
-      Call* call,
-      const MediaConfig& config,
-      const CryptoOptions& crypto_options,
-      absl::AnyInvocable<void(uint32_t ssrc)> on_first_packet) = 0;
+                             const> on_frame_delivered_callback) = 0;
 };
 
 class VoiceEngineInterface : public RtpHeaderExtensionQueryInterface,
@@ -208,15 +186,15 @@ class VoiceEngineInterface : public RtpHeaderExtensionQueryInterface,
       absl::AnyInvocable<void()> parameters_changed_callback =
           nullptr) override = 0;
 
-  using VoiceChannelFactoryInterface::CreateReceiveChannel;
-
   std::unique_ptr<VoiceMediaReceiveChannelInterface> CreateReceiveChannel(
       const Environment& env,
       Call* call,
       const MediaConfig& config,
       const AudioOptions& options,
       const CryptoOptions& crypto_options,
-      absl::AnyInvocable<void(uint32_t ssrc)> on_first_packet) override = 0;
+      absl::AnyInvocable<void(uint32_t ssrc)> on_first_packet,
+      absl::AnyInvocable<void(uint32_t ssrc, const RtpPacketInfos&, Timestamp)
+                             const> on_frame_delivered_callback) override = 0;
 
   // Legacy: Retrieve list of supported codecs.
   // + protection codecs, and assigns PT numbers that may have to be
@@ -264,14 +242,14 @@ class VideoEngineInterface : public RtpHeaderExtensionQueryInterface,
           video_encoder_switch_request_callback,
       absl::AnyInvocable<void()> parameters_changed_callback) override = 0;
 
-  using VideoChannelFactoryInterface::CreateReceiveChannel;
-
   std::unique_ptr<VideoMediaReceiveChannelInterface> CreateReceiveChannel(
       const Environment& env,
       Call* call,
       const MediaConfig& config,
       const CryptoOptions& crypto_options,
-      absl::AnyInvocable<void(uint32_t ssrc)> on_first_packet) override = 0;
+      absl::AnyInvocable<void(uint32_t ssrc)> on_first_packet,
+      absl::AnyInvocable<void(uint32_t ssrc, const RtpPacketInfos&, Timestamp)
+                             const> on_frame_delivered_callback) override = 0;
 
   // Legacy: Retrieve list of supported codecs.
   // + protection codecs, and assigns PT numbers that may have to be
@@ -341,7 +319,7 @@ class CompositeMediaEngine : public MediaEngineInterface {
 };
 
 RtpParameters CreateRtpParametersWithOneEncoding();
-RtpParameters CreateRtpParametersWithEncodings(StreamParams sp);
+RtpParameters CreateRtpParametersWithEncodings(const StreamParams& sp);
 
 // Returns a vector of RTP extensions as visible from RtpSender/Receiver
 // GetCapabilities(). The returned vector only shows what will definitely be

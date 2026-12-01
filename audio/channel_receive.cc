@@ -45,9 +45,7 @@
 #include "api/rtp_packet_infos.h"
 #include "api/scoped_refptr.h"
 #include "api/sequence_checker.h"
-#include "api/task_queue/pending_task_safety_flag.h"
 #include "api/task_queue/task_queue_base.h"
-#include "api/transport/rtp/rtp_source.h"
 #include "api/units/time_delta.h"
 #include "api/units/timestamp.h"
 #include "audio/audio_level.h"
@@ -71,7 +69,6 @@
 #include "modules/rtp_rtcp/source/rtp_packet_received.h"
 #include "modules/rtp_rtcp/source/rtp_rtcp_config.h"
 #include "modules/rtp_rtcp/source/rtp_rtcp_impl2.h"
-#include "modules/rtp_rtcp/source/source_tracker.h"
 #include "rtc_base/buffer.h"
 #include "rtc_base/checks.h"
 #include "rtc_base/logging.h"
@@ -237,8 +234,6 @@ class ChannelReceive : public ChannelReceiveInterface,
 
   int PreferredSampleRate() const override;
 
-  std::vector<RtpSource> GetSources() const override;
-
   // Sets a frame transformer between the depacketizer and the decoder, to
   // transform the received frames before decoding them.
   void SetDepacketizerToDecoderFrameTransformer(
@@ -262,10 +257,9 @@ class ChannelReceive : public ChannelReceiveInterface,
                      size_t packet_length,
                      const RTPHeader& header,
                      Timestamp receive_time) RTC_RUN_ON(worker_thread_checker_);
-  void UpdatePlayoutTimestamp(bool rtcp, Timestamp now)
-      RTC_RUN_ON(worker_thread_checker_);
-
   int GetRtpTimestampRateHz() const;
+  int GetRtpTimestampRateHzLocked() const
+      RTC_EXCLUSIVE_LOCKS_REQUIRED(neteq_mutex_);
 
   void OnReceivedPayloadData(std::span<const uint8_t> payload,
                              const RTPHeader& header,
@@ -284,7 +278,6 @@ class ChannelReceive : public ChannelReceiveInterface,
 
   const Environment env_;
   TaskQueueBase* const worker_thread_;
-  ScopedTaskSafety worker_safety_;
 
   // Methods accessed from audio and video threads are checked for sequential-
   // only access. We don't necessarily own and control these threads, so thread
@@ -295,12 +288,12 @@ class ChannelReceive : public ChannelReceiveInterface,
   bool playing_ RTC_GUARDED_BY(worker_thread_checker_) = false;
 
   // Indexed by payload type.
-  std::map<uint8_t, int> payload_type_frequencies_;
+  std::map<uint8_t, int> payload_type_frequencies_
+      RTC_GUARDED_BY(worker_thread_checker_);
 
   const std::unique_ptr<ReceiveStatistics> rtp_receive_statistics_;
   const std::unique_ptr<ModuleRtpRtcpImpl2> rtp_rtcp_;
   const uint32_t remote_ssrc_;
-  SourceTracker source_tracker_ RTC_GUARDED_BY(&worker_thread_checker_);
   const absl::AnyInvocable<void(const RtpPacketInfos&, Timestamp) const>
       on_frame_delivered_callback_;
 
@@ -311,6 +304,8 @@ class ChannelReceive : public ChannelReceiveInterface,
 
   mutable Mutex neteq_mutex_;
   const std::unique_ptr<NetEq> neteq_ RTC_GUARDED_BY(neteq_mutex_);
+  // The system time of the last audio frame pulled from NetEq.
+  std::optional<Timestamp> last_playout_time_ RTC_GUARDED_BY(neteq_mutex_);
   acm2::ResamplerHelper resampler_helper_
       RTC_GUARDED_BY(audio_thread_race_checker_);
 
@@ -324,12 +319,6 @@ class ChannelReceive : public ChannelReceiveInterface,
 
   RemoteNtpTimeEstimator ntp_estimator_ RTC_GUARDED_BY(ts_stats_lock_);
 
-  // Timestamp of the audio pulled from NetEq.
-  std::optional<uint32_t> jitter_buffer_playout_timestamp_;
-
-  std::optional<Syncable::PlayoutInfo> playout_timestamp_
-      RTC_GUARDED_BY(worker_thread_checker_);
-  uint32_t playout_delay_ms_ RTC_GUARDED_BY(worker_thread_checker_);
   std::optional<NtpTime> playout_timestamp_ntp_
       RTC_GUARDED_BY(worker_thread_checker_);
   std::optional<Timestamp> playout_timestamp_ntp_time_
@@ -337,9 +326,11 @@ class ChannelReceive : public ChannelReceiveInterface,
 
   mutable Mutex ts_stats_lock_;
 
-  RtpTimestampUnwrapper rtp_ts_wraparound_handler_;
+  RtpTimestampUnwrapper rtp_ts_wraparound_handler_
+      RTC_GUARDED_BY(audio_thread_race_checker_);
   // The rtp timestamp of the first played out audio frame.
-  int64_t capture_start_rtp_time_stamp_;
+  int64_t capture_start_rtp_time_stamp_
+      RTC_GUARDED_BY(audio_thread_race_checker_);
   // The capture ntp time (in local timebase) of the first played out audio
   // frame.
   int64_t capture_start_ntp_time_ms_ RTC_GUARDED_BY(ts_stats_lock_);
@@ -377,7 +368,8 @@ class ChannelReceive : public ChannelReceiveInterface,
   RtcpPacketTypeCounter rtcp_packet_type_counter_
       RTC_GUARDED_BY(worker_thread_checker_);
 
-  std::map<int, SdpAudioFormat> payload_type_map_;
+  std::map<int, SdpAudioFormat> payload_type_map_
+      RTC_GUARDED_BY(worker_thread_checker_);
 
   std::unique_ptr<NackTracker> nack_tracker_
       RTC_GUARDED_BY(worker_thread_checker_);
@@ -401,12 +393,11 @@ void ChannelReceive::OnReceivedPayloadData(std::span<const uint8_t> payload,
     // playing and (b) any audio/video synchronization. But the alternative is
     // that muting playout also stops the SourceTracker from updating RtpSource
     // information.
-    RtpPacketInfos packet_infos({RtpPacketInfo(header, receive_time)});
-    Timestamp now = env_.clock().CurrentTime();
     if (on_frame_delivered_callback_) {
-      on_frame_delivered_callback_(packet_infos, now);
+      on_frame_delivered_callback_(
+          RtpPacketInfos({RtpPacketInfo(header, receive_time)}),
+          env_.clock().CurrentTime());
     }
-    source_tracker_.OnFrameDelivered(packet_infos, now);
     return;
   }
 
@@ -428,7 +419,7 @@ void ChannelReceive::InitFrameTransformerDelegate(
     scoped_refptr<FrameTransformerInterface> frame_transformer) {
   RTC_DCHECK(frame_transformer);
   RTC_DCHECK(!frame_transformer_delegate_);
-  RTC_DCHECK(worker_thread_->IsCurrent());
+  RTC_DCHECK_RUN_ON(&worker_thread_checker_);
 
   // Pass a callback to ChannelReceive::OnReceivedPayloadData, to be called by
   // the delegate to receive transformed audio.
@@ -453,8 +444,16 @@ AudioMixer::Source::AudioFrameInfo ChannelReceive::GetAudioFrameWithInfo(
                      "sample_rate_hz", sample_rate_hz);
   RTC_DCHECK_RUNS_SERIALIZED(&audio_thread_race_checker_);
 
+  Timestamp now = env_.clock().CurrentTime();
   env_.event_log().Log(std::make_unique<RtcEventAudioPlayout>(remote_ssrc_));
 
+  const bool report_histograms =
+      ++audio_frame_interval_count_ >= kHistogramReportingInterval;
+  if (report_histograms) {
+    audio_frame_interval_count_ = 0;
+  }
+  int target_delay_ms = 0;
+  int jitter_buffer_delay_ms = 0;
   {
     MutexLock lock(&neteq_mutex_);
     if (neteq_->GetAudio(audio_frame) != NetEq::kOK) {
@@ -468,13 +467,82 @@ AudioMixer::Source::AudioFrameInfo ChannelReceive::GetAudioFrameWithInfo(
                        "error", 1);
       return AudioMixer::Source::AudioFrameInfo::kError;
     }
+    last_playout_time_ = now;
+    // Sample the delays for the histograms while the lock is held anyway.
+    if (report_histograms) {
+      target_delay_ms = neteq_->TargetDelayMs();
+      jitter_buffer_delay_ms = neteq_->FilteredCurrentDelayMs();
+    }
+  }
+
+  // Update the stats with NetEq's muted state before MaybeResample(), which
+  // unmutes a frame whose resampled output can still hold the tail of the
+  // audio before it.
+  {
+    MutexLock lock(&call_stats_mutex_);
+    call_stats_.DecodedByNetEq(audio_frame->speech_type_, audio_frame->muted());
   }
 
   resampler_helper_.MaybeResample(sample_rate_hz, audio_frame);
 
-  {
-    MutexLock lock(&call_stats_mutex_);
-    call_stats_.DecodedByNetEq(audio_frame->speech_type_, audio_frame->muted());
+  bool has_capture_time = false;
+  for (const auto& packet_info : audio_frame->packet_infos_) {
+    if (packet_info.absolute_capture_time().has_value()) {
+      has_capture_time = true;
+      break;
+    }
+  }
+
+  if (capture_start_rtp_time_stamp_ < 0 && audio_frame->timestamp_ != 0) {
+    // The first frame with a valid rtp timestamp.
+    capture_start_rtp_time_stamp_ = audio_frame->timestamp_;
+  }
+
+  const bool has_valid_timestamp = capture_start_rtp_time_stamp_ >= 0;
+
+  // Update capture clock offsets and NTP estimate under a single ts_stats_lock_
+  // acquisition to minimize lock contention and avoid taking the lock inside
+  // loops.
+  if (has_capture_time || has_valid_timestamp) {
+    MutexLock lock(&ts_stats_lock_);
+    if (has_capture_time) {
+      RtpPacketInfos::vector_type packet_infos;
+      packet_infos.reserve(audio_frame->packet_infos_.size());
+      for (const auto& packet_info : audio_frame->packet_infos_) {
+        RtpPacketInfo new_packet_info(packet_info);
+        if (packet_info.absolute_capture_time().has_value()) {
+          new_packet_info.set_local_capture_clock_offset(
+              CaptureClockOffsetUpdater::ConvertToTimeDelta(
+                  capture_clock_offset_updater_
+                      .AdjustEstimatedCaptureClockOffset(
+                          packet_info.absolute_capture_time()
+                              ->estimated_capture_clock_offset)));
+        }
+        packet_infos.push_back(std::move(new_packet_info));
+      }
+      audio_frame->packet_infos_ = RtpPacketInfos(std::move(packet_infos));
+    }
+
+    if (has_valid_timestamp) {
+      // audio_frame.timestamp_ should be valid from now on.
+      // Compute elapsed time.
+      int64_t unwrap_timestamp =
+          rtp_ts_wraparound_handler_.Unwrap(audio_frame->timestamp_);
+      audio_frame->elapsed_time_ms_ =
+          (unwrap_timestamp - capture_start_rtp_time_stamp_) /
+          (GetRtpTimestampRateHz() / 1000);
+
+      // Compute ntp time.
+      audio_frame->ntp_time_ms_ =
+          ntp_estimator_.Estimate(audio_frame->timestamp_);
+      // `ntp_time_ms_` won't be valid until at least 2 RTCP SRs are received.
+      if (audio_frame->ntp_time_ms_ > 0) {
+        // Compute `capture_start_ntp_time_ms_` so that
+        // `capture_start_ntp_time_ms_` + `elapsed_time_ms_` == `ntp_time_ms_`
+        capture_start_ntp_time_ms_ =
+            audio_frame->ntp_time_ms_ - audio_frame->elapsed_time_ms_;
+      }
+    }
   }
 
   {
@@ -483,11 +551,11 @@ AudioMixer::Source::AudioFrameInfo ChannelReceive::GetAudioFrameWithInfo(
     // External recipients of the audio (e.g. via AudioTrack), will do their
     // own mixing/dynamic processing.
     MutexLock lock(&audio_sink_mutex_);
-    if (audio_sink_) {
+    if (audio_sink_ != nullptr) {
       AudioSinkInterface::Data data(
           audio_frame->data(), audio_frame->samples_per_channel_,
           audio_frame->sample_rate_hz_, audio_frame->num_channels_,
-          audio_frame->timestamp_);
+          audio_frame->timestamp_, &audio_frame->packet_infos_);
       audio_sink_->OnData(data);
     }
   }
@@ -505,83 +573,15 @@ AudioMixer::Source::AudioFrameInfo ChannelReceive::GetAudioFrameWithInfo(
   // https://crbug.com/webrtc/7517).
   output_audio_level_.ComputeLevel(*audio_frame, kAudioSampleDurationSeconds);
 
-  if (capture_start_rtp_time_stamp_ < 0 && audio_frame->timestamp_ != 0) {
-    // The first frame with a valid rtp timestamp.
-    capture_start_rtp_time_stamp_ = audio_frame->timestamp_;
+  if (!audio_frame->packet_infos_.empty() && on_frame_delivered_callback_) {
+    on_frame_delivered_callback_(audio_frame->packet_infos_, now);
   }
 
-  if (capture_start_rtp_time_stamp_ >= 0) {
-    // audio_frame.timestamp_ should be valid from now on.
-    // Compute elapsed time.
-    int64_t unwrap_timestamp =
-        rtp_ts_wraparound_handler_.Unwrap(audio_frame->timestamp_);
-    audio_frame->elapsed_time_ms_ =
-        (unwrap_timestamp - capture_start_rtp_time_stamp_) /
-        (GetRtpTimestampRateHz() / 1000);
-
-    {
-      MutexLock lock(&ts_stats_lock_);
-      // Compute ntp time.
-      audio_frame->ntp_time_ms_ =
-          ntp_estimator_.Estimate(audio_frame->timestamp_);
-      // `ntp_time_ms_` won't be valid until at least 2 RTCP SRs are received.
-      if (audio_frame->ntp_time_ms_ > 0) {
-        // Compute `capture_start_ntp_time_ms_` so that
-        // `capture_start_ntp_time_ms_` + `elapsed_time_ms_` == `ntp_time_ms_`
-        capture_start_ntp_time_ms_ =
-            audio_frame->ntp_time_ms_ - audio_frame->elapsed_time_ms_;
-      }
-    }
-  }
-
-  // Fill in local capture clock offset in `audio_frame->packet_infos_`.
-  RtpPacketInfos::vector_type packet_infos;
-  for (auto& packet_info : audio_frame->packet_infos_) {
-    RtpPacketInfo new_packet_info(packet_info);
-    if (packet_info.absolute_capture_time().has_value()) {
-      MutexLock lock(&ts_stats_lock_);
-      new_packet_info.set_local_capture_clock_offset(
-          CaptureClockOffsetUpdater::ConvertToTimeDelta(
-              capture_clock_offset_updater_.AdjustEstimatedCaptureClockOffset(
-                  packet_info.absolute_capture_time()
-                      ->estimated_capture_clock_offset)));
-    }
-    packet_infos.push_back(std::move(new_packet_info));
-  }
-  audio_frame->packet_infos_ = RtpPacketInfos(std::move(packet_infos));
-  if (!audio_frame->packet_infos_.empty()) {
-    Timestamp delivery_time = env_.clock().CurrentTime();
-    if (on_frame_delivered_callback_) {
-      on_frame_delivered_callback_(audio_frame->packet_infos_, delivery_time);
-    }
-    worker_thread_->PostTask(SafeTask(
-        worker_safety_.flag(),
-        [this, infos_copy = audio_frame->packet_infos_, delivery_time]() {
-          RTC_DCHECK_RUN_ON(&worker_thread_checker_);
-          source_tracker_.OnFrameDelivered(infos_copy, delivery_time);
-        }));
-  }
-
-  ++audio_frame_interval_count_;
-  if (audio_frame_interval_count_ >= kHistogramReportingInterval) {
-    audio_frame_interval_count_ = 0;
-    worker_thread_->PostTask(SafeTask(worker_safety_.flag(), [this]() {
-      RTC_DCHECK_RUN_ON(&worker_thread_checker_);
-      int jitter_buffer_delay, target_delay;
-      {
-        MutexLock lock(&neteq_mutex_);
-        target_delay = neteq_->TargetDelayMs();
-        jitter_buffer_delay = neteq_->FilteredCurrentDelayMs();
-      }
-      RTC_HISTOGRAM_COUNTS_1000("WebRTC.Audio.TargetJitterBufferDelayMs",
-                                target_delay);
-      RTC_HISTOGRAM_COUNTS_1000("WebRTC.Audio.ReceiverDelayEstimateMs",
-                                jitter_buffer_delay + playout_delay_ms_);
-      RTC_HISTOGRAM_COUNTS_1000("WebRTC.Audio.ReceiverJitterBufferDelayMs",
-                                jitter_buffer_delay);
-      RTC_HISTOGRAM_COUNTS_1000("WebRTC.Audio.ReceiverDeviceDelayMs",
-                                playout_delay_ms_);
-    }));
+  if (report_histograms) {
+    RTC_HISTOGRAM_COUNTS_1000("WebRTC.Audio.TargetJitterBufferDelayMs",
+                              target_delay_ms);
+    RTC_HISTOGRAM_COUNTS_1000("WebRTC.Audio.ReceiverJitterBufferDelayMs",
+                              jitter_buffer_delay_ms);
   }
 
   TRACE_EVENT_END2("webrtc", "ChannelReceive::GetAudioFrameWithInfo", "gain",
@@ -636,7 +636,6 @@ ChannelReceive::ChannelReceive(
                                     // RingRTC change to configure the RTCP report interval.
                                     rtcp_report_interval_ms)),
       remote_ssrc_(remote_ssrc),
-      source_tracker_(&env_.clock()),
       on_frame_delivered_callback_(std::move(on_frame_delivered_callback)),
       neteq_(CreateNetEq(neteq_factory,
                          jitter_buffer_max_packets,
@@ -645,15 +644,14 @@ ChannelReceive::ChannelReceive(
                          // RingRTC change to configure the jitter buffer's max target delay.
                          jitter_buffer_max_target_delay_ms,
                          env_,
-                         decoder_factory)),
+                         std::move(decoder_factory))),
       ntp_estimator_(&env_.clock()),
-      playout_delay_ms_(0),
       capture_start_rtp_time_stamp_(-1),
       capture_start_ntp_time_ms_(-1),
       audio_device_module_(audio_device_module),
       output_gain_(1.0f),
       packet_router_(packet_router),
-      frame_decryptor_(frame_decryptor),
+      frame_decryptor_(std::move(frame_decryptor)),
       crypto_options_(crypto_options),
       absolute_capture_time_interpolator_(&env_.clock()),
       on_first_packet_(std::move(on_first_packet)) {
@@ -697,6 +695,7 @@ void ChannelReceive::StopPlayout() {
   playing_ = false;
   output_audio_level_.ResetLevelFullRange();
   MutexLock lock(&neteq_mutex_);
+  last_playout_time_.reset();
   neteq_->FlushBuffers();
   if (nack_tracker_) {
     nack_tracker_->Reset();
@@ -722,6 +721,9 @@ std::optional<std::pair<int, SdpAudioFormat>> ChannelReceive::GetReceiveCodec()
 void ChannelReceive::SetReceiveCodecs(
     const std::map<int, SdpAudioFormat>& codecs) {
   RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+  // Rebuild, so that payload types which are no longer negotiated are dropped
+  // in OnRtpPacket(), consistent with `payload_type_map_` and NetEq.
+  payload_type_frequencies_.clear();
   for (const auto& kv : codecs) {
     RTC_DCHECK_GE(kv.second.clockrate_hz, 1000);
     payload_type_frequencies_[kv.first] = kv.second.clockrate_hz;
@@ -742,9 +744,6 @@ void ChannelReceive::OnRtpPacket(const RtpPacketReceived& packet) {
 
   last_received_rtp_timestamp_ = packet.Timestamp();
   last_received_rtp_system_time_ = now;
-
-  // Store playout timestamp for the received RTP packet
-  UpdatePlayoutTimestamp(false, now);
 
   const auto& it = payload_type_frequencies_.find(packet.PayloadType());
   if (it == payload_type_frequencies_.end())
@@ -842,9 +841,6 @@ void ChannelReceive::ReceivePacket(const uint8_t* packet,
 
 void ChannelReceive::ReceivedRTCPPacket(const uint8_t* data, size_t length) {
   RTC_DCHECK_RUN_ON(&worker_thread_checker_);
-  // Store playout timestamp for the received RTCP packet
-  UpdatePlayoutTimestamp(true, env_.clock().CurrentTime());
-
   // Deliver RTCP packet to RTP/RTCP module for parsing
   rtp_rtcp_->IncomingRtcpPacket(std::span(data, length));
 
@@ -1096,8 +1092,10 @@ AudioDecodingCallStats ChannelReceive::GetDecodingCallStatistics() const {
 uint32_t ChannelReceive::GetDelayEstimate() const {
   RTC_DCHECK_RUN_ON(&worker_thread_checker_);
   // Return the current jitter buffer delay + playout delay.
+  uint16_t delay_ms = 0;
+  audio_device_module_->PlayoutDelay(&delay_ms);
   MutexLock lock(&neteq_mutex_);
-  return neteq_->FilteredCurrentDelayMs() + playout_delay_ms_;
+  return neteq_->FilteredCurrentDelayMs() + delay_ms;
 }
 
 bool ChannelReceive::SetMinimumPlayoutDelay(TimeDelta delay) {
@@ -1118,7 +1116,40 @@ bool ChannelReceive::SetMinimumPlayoutDelay(TimeDelta delay) {
 std::optional<Syncable::PlayoutInfo> ChannelReceive::GetPlayoutRtpTimestamp()
     const {
   RTC_DCHECK_RUN_ON(&worker_thread_checker_);
-  return playout_timestamp_;
+
+  std::optional<uint32_t> playout_timestamp;
+  Timestamp last_playout_time = Timestamp::Zero();
+  int rtp_timestamp_rate_hz = 0;
+  {
+    MutexLock lock(&neteq_mutex_);
+    if (!last_playout_time_) {
+      return std::nullopt;
+    }
+    last_playout_time = *last_playout_time_;
+    playout_timestamp = neteq_->GetPlayoutTimestamp();
+    rtp_timestamp_rate_hz = GetRtpTimestampRateHzLocked();
+  }
+
+  if (!playout_timestamp) {
+    // This can happen if this channel has not received any RTP packets. In
+    // this case, NetEq is not capable of computing a playout timestamp.
+    return std::nullopt;
+  }
+
+  uint16_t delay_ms = 0;
+  if (audio_device_module_->PlayoutDelay(&delay_ms) == -1) {
+    RTC_DLOG(LS_WARNING)
+        << "ChannelReceive::GetPlayoutRtpTimestamp() failed to read"
+           " playout delay from the ADM";
+    return std::nullopt;
+  }
+
+  uint32_t adjusted_playout_timestamp =
+      *playout_timestamp - (delay_ms * (rtp_timestamp_rate_hz / 1000));
+  return Syncable::PlayoutInfo{
+      .time = last_playout_time,
+      .rtp_timestamp = adjusted_playout_timestamp,
+  };
 }
 
 void ChannelReceive::SetEstimatedPlayoutNtpTimestamp(NtpTime ntp_time,
@@ -1179,51 +1210,22 @@ std::optional<Syncable::Info> ChannelReceive::GetSyncInfo() const {
   info.latest_received_capture_rtp_timestamp = *last_received_rtp_timestamp_;
   info.latest_receive_time = *last_received_rtp_system_time_;
 
+  uint16_t delay_ms = 0;
+  audio_device_module_->PlayoutDelay(&delay_ms);
+
   MutexLock lock(&neteq_mutex_);
   int jitter_buffer_delay = neteq_->FilteredCurrentDelayMs();
-  info.current_delay =
-      TimeDelta::Millis(jitter_buffer_delay + playout_delay_ms_);
+  info.current_delay = TimeDelta::Millis(jitter_buffer_delay + delay_ms);
 
   return info;
 }
 
-void ChannelReceive::UpdatePlayoutTimestamp(bool rtcp, Timestamp now) {
-  RTC_DCHECK_RUN_ON(&worker_thread_checker_);
-
-  {
-    MutexLock lock(&neteq_mutex_);
-    jitter_buffer_playout_timestamp_ = neteq_->GetPlayoutTimestamp();
-  }
-
-  if (!jitter_buffer_playout_timestamp_) {
-    // This can happen if this channel has not received any RTP packets. In
-    // this case, NetEq is not capable of computing a playout timestamp.
-    return;
-  }
-
-  uint16_t delay_ms = 0;
-  if (audio_device_module_->PlayoutDelay(&delay_ms) == -1) {
-    RTC_DLOG(LS_WARNING)
-        << "ChannelReceive::UpdatePlayoutTimestamp() failed to read"
-           " playout delay from the ADM";
-    return;
-  }
-
-  RTC_DCHECK(jitter_buffer_playout_timestamp_);
-  uint32_t playout_timestamp = *jitter_buffer_playout_timestamp_;
-
-  // Remove the playout delay.
-  playout_timestamp -= (delay_ms * (GetRtpTimestampRateHz() / 1000));
-
-  if (!rtcp && (!playout_timestamp_.has_value() ||
-                playout_timestamp_->rtp_timestamp != playout_timestamp)) {
-    playout_timestamp_ = {{.time = now, .rtp_timestamp = playout_timestamp}};
-  }
-  playout_delay_ms_ = delay_ms;
-}
-
 int ChannelReceive::GetRtpTimestampRateHz() const {
   MutexLock lock(&neteq_mutex_);
+  return GetRtpTimestampRateHzLocked();
+}
+
+int ChannelReceive::GetRtpTimestampRateHzLocked() const {
   const std::optional<NetEq::DecoderFormat> decoder_format =
       neteq_->GetCurrentDecoderFormat();
 
@@ -1237,11 +1239,6 @@ int ChannelReceive::GetRtpTimestampRateHz() const {
   return (decoder_format && decoder_format->sdp_format.clockrate_hz != 0)
              ? decoder_format->sdp_format.clockrate_hz
              : neteq_->last_output_sample_rate_hz();
-}
-
-std::vector<RtpSource> ChannelReceive::GetSources() const {
-  RTC_DCHECK_RUN_ON(&worker_thread_checker_);
-  return source_tracker_.GetSources();
 }
 
 // RingRTC change to configure opus
@@ -1283,7 +1280,7 @@ std::unique_ptr<ChannelReceiveInterface> CreateChannelReceive(
       jitter_buffer_max_target_delay_ms,
       // RingRTC change to configure the RTCP report interval.
       rtcp_report_interval_ms,
-      enable_non_sender_rtt, decoder_factory,
+      enable_non_sender_rtt, std::move(decoder_factory),
       std::move(frame_decryptor), crypto_options, std::move(frame_transformer),
       std::move(on_first_packet), packet_router,
       std::move(on_frame_delivered_callback));

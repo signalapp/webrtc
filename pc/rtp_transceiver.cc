@@ -33,6 +33,7 @@
 #include "api/media_stream_interface.h"
 #include "api/media_types.h"
 #include "api/rtc_error.h"
+#include "api/rtp_packet_infos.h"
 #include "api/rtp_parameters.h"
 #include "api/rtp_receiver_interface.h"
 #include "api/rtp_sender_interface.h"
@@ -41,6 +42,7 @@
 #include "api/sequence_checker.h"
 #include "api/task_queue/pending_task_safety_flag.h"
 #include "api/task_queue/task_queue_base.h"
+#include "api/units/timestamp.h"
 #include "api/video/video_bitrate_allocator_factory.h"
 #include "api/video_codecs/scalability_mode.h"
 #include "call/call.h"
@@ -187,7 +189,8 @@ scoped_refptr<RtpSenderProxyWithInternal<RtpSenderInternal>> CreateSender(
 
 template <typename RtpReceiverT, typename ReceiveInterface>
 scoped_refptr<RtpReceiverProxyWithInternal<RtpReceiverInternal>>
-CreateReceiverOfType(Thread* signaling_thread,
+CreateReceiverOfType(const Environment& env,
+                     Thread* signaling_thread,
                      Thread* worker_thread,
                      absl::string_view receiver_id,
                      MediaReceiveChannelInterface* receive_channel,
@@ -197,10 +200,11 @@ CreateReceiverOfType(Thread* signaling_thread,
       make_ref_counted<RtpReceiverT>(
           worker_thread, receiver_id, std::vector<std::string>(),
           std::move(enable_sframe_at_owner),
-          static_cast<ReceiveInterface*>(receive_channel)));
+          static_cast<ReceiveInterface*>(receive_channel), &env.clock()));
 }
 
 scoped_refptr<RtpReceiverProxyWithInternal<RtpReceiverInternal>> CreateReceiver(
+    const Environment& env,
     MediaType media_type,
     Thread* signaling_thread,
     Thread* worker_thread,
@@ -210,13 +214,13 @@ scoped_refptr<RtpReceiverProxyWithInternal<RtpReceiverInternal>> CreateReceiver(
   if (media_type == MediaType::AUDIO) {
     return CreateReceiverOfType<AudioRtpReceiver,
                                 VoiceMediaReceiveChannelInterface>(
-        signaling_thread, worker_thread, receiver_id, receive_channel,
+        env, signaling_thread, worker_thread, receiver_id, receive_channel,
         std::move(enable_sframe_at_owner));
   }
   RTC_DCHECK_EQ(media_type, MediaType::VIDEO);
   return CreateReceiverOfType<VideoRtpReceiver,
                               VideoMediaReceiveChannelInterface>(
-      signaling_thread, worker_thread, receiver_id, receive_channel,
+      env, signaling_thread, worker_thread, receiver_id, receive_channel,
       std::move(enable_sframe_at_owner));
 }
 
@@ -236,15 +240,18 @@ CreateMediaContentChannels(
     VideoMediaSendChannelInterface::EncoderSwitchRequestCallback
         video_encoder_switch_request_callback,
     absl::AnyInvocable<void()> parameters_changed_callback,
-    absl::AnyInvocable<void(uint32_t ssrc)> on_first_packet) {
+    absl::AnyInvocable<void(uint32_t ssrc)> on_first_packet,
+    absl::AnyInvocable<void(uint32_t ssrc, const RtpPacketInfos&, Timestamp)
+                           const> on_frame_delivered_callback) {
   if (media_type == MediaType::AUDIO) {
     RTC_DCHECK(voice_factory);
     return {voice_factory->CreateSendChannel(
                 env, call, media_config, audio_options, crypto_options,
                 std::move(parameters_changed_callback)),
-            voice_factory->CreateReceiveChannel(env, call, media_config,
-                                                audio_options, crypto_options,
-                                                std::move(on_first_packet))};
+            voice_factory->CreateReceiveChannel(
+                env, call, media_config, audio_options, crypto_options,
+                std::move(on_first_packet),
+                std::move(on_frame_delivered_callback))};
   }
   RTC_DCHECK(video_factory);
   return {
@@ -254,7 +261,8 @@ CreateMediaContentChannels(
           std::move(video_encoder_switch_request_callback),
           std::move(parameters_changed_callback)),
       video_factory->CreateReceiveChannel(
-          env, call, media_config, crypto_options, std::move(on_first_packet))};
+          env, call, media_config, crypto_options, std::move(on_first_packet),
+          std::move(on_frame_delivered_callback))};
 }
 
 std::vector<absl::AnyInvocable<void() &&>> DetachAndGetStopTasksForSenders(
@@ -347,9 +355,7 @@ RtpTransceiver::RtpTransceiver(
   receivers_.push_back(std::move(receiver));
   if (media_type_ == MediaType::VIDEO) {
     ConfigureExtraVideoHeaderExtensions(
-        sender_internal
-            ->GetParametersInternal(/*may_use_cache*/ true,
-                                    /*with_all_layers=*/false)
+        sender_internal->GetParametersInternal(/*with_all_layers=*/false)
             .encodings,
         header_extensions_to_negotiate_);
   }
@@ -421,7 +427,8 @@ RtpTransceiver::RtpTransceiver(
           RTC_DCHECK_RUN_ON(thread_);
           OnFirstPacketReceived_s(ssrc);
         }));
-      });
+      },
+      GetOnFrameDeliveredCallback());
 
   auto sender = CreateSender(
       media_type_, env_, context_, legacy_stats_, set_streams_observer_,
@@ -437,7 +444,8 @@ RtpTransceiver::RtpTransceiver(
   RTC_DCHECK(set_track_succeeded);
 
   receivers_.push_back(CreateReceiver(
-      media_type_, context_->signaling_thread(), context_->worker_thread(),
+      env_, media_type_, context_->signaling_thread(),
+      context_->worker_thread(),
       receiver_id.empty() ? CreateRandomUuid() : receiver_id,
       owned_receive_channel_.get(),
       absl::bind_front(&RtpTransceiver::TryToEnableSframe, this)));
@@ -521,7 +529,8 @@ void RtpTransceiver::CreateChannel(
             RTC_DCHECK_RUN_ON(thread_);
             OnFirstPacketReceived_s(ssrc);
           }));
-        });
+        },
+        GetOnFrameDeliveredCallback());
     media_send_channel = std::move(channels.first);
     media_receive_channel = std::move(channels.second);
     needs_set_media_channels = true;
@@ -546,7 +555,7 @@ void RtpTransceiver::CreateChannel(
         [this, media_send_channel = std::move(media_send_channel),
          media_receive_channel = std::move(media_receive_channel),
          construct_channel = std::move(construct_channel)]() mutable
-            -> RTCErrorOr<ScopedOperationsBatcher::FinalizerTask> {
+            -> ScopedOperationsBatcher::BatchTaskResult {
           RTC_DCHECK_RUN_ON(context()->worker_thread());
           SetMediaChannels(media_send_channel.get(),
                            media_receive_channel.get());
@@ -564,7 +573,7 @@ void RtpTransceiver::CreateChannel(
 
   network_tasks.AddWithFinalizer(
       [this, transport_lookup = std::move(transport_lookup)]() mutable
-          -> RTCErrorOr<ScopedOperationsBatcher::FinalizerTask> {
+          -> ScopedOperationsBatcher::BatchTaskResult {
         RTC_DCHECK_RUN_ON(context()->network_thread());
         auto result = InitializeOnNetworkThread(std::move(transport_lookup));
         if (!result.ok()) {
@@ -864,11 +873,15 @@ void RtpTransceiver::OnFirstPacketReceived_s(uint32_t ssrc) {
       return;
     }
   }
+  // Bind the first receiver that doesn't have a signaled SSRC. If the receiver
+  // is already bound to an unsignaled SSRC (e.g. the remote endpoint changed
+  // the SSRC), the new SSRC replaces it, matching the worker thread where the
+  // most recent unsignaled stream is used (see `RtpReceiverBase::ssrc()`).
   for (const auto& receiver : receivers_) {
-    if (!receiver->internal()->ssrc_s().has_value()) {
-      receiver->internal()->SetSsrc_s(ssrc);
+    if (!receiver->internal()->has_signaled_ssrc_s()) {
+      receiver->internal()->SetUnsignaledSsrc_s(ssrc);
       receiver->internal()->NotifyFirstPacketReceived(ssrc);
-      break;  // Bind first unbound receiver.
+      break;
     }
   }
 }
@@ -1006,8 +1019,7 @@ void RtpTransceiver::ApplySframeEnabled(bool sframe_enabled) {
   sframe_enabled_ = sframe_enabled;
 
   if (sframe_enabled && channel_) {
-    // TODO(bugs.webrtc.org/479862368): Enable Sframe on the media send and
-    // receive channels when the encryption pipeline is implemented.
+    channel_->EnableSframe();
   }
 }
 
@@ -1116,7 +1128,7 @@ RtpTransceiver::StopStandardAsync() {
   auto stop_task = GetStopSendingAndReceiving();
 
   return [this, stop_task = std::move(stop_task)]() mutable
-             -> RTCErrorOr<ScopedOperationsBatcher::FinalizerTask> {
+             -> ScopedOperationsBatcher::BatchTaskResult {
     RTC_DCHECK_RUN_ON(context()->worker_thread());
     std::move(stop_task)();
     return ScopedOperationsBatcher::FinalizerTask([this]() {
@@ -1326,6 +1338,15 @@ bool IsMandatoryHeaderExtension(absl::string_view uri) {
   return uri == RtpExtension::kMidUri;
 }
 
+void ReofferMandatoryHeaderExtensions(
+    std::vector<RtpHeaderExtensionCapability>& capabilities) {
+  for (auto& capability : capabilities) {
+    if (IsMandatoryHeaderExtension(capability.uri)) {
+      capability.direction = RtpTransceiverDirection::kSendRecv;
+    }
+  }
+}
+
 RTCError RtpTransceiver::SetHeaderExtensionsToNegotiate(
     std::span<const RtpHeaderExtensionCapability> header_extensions) {
   RTC_DCHECK_RUN_ON(thread_);
@@ -1376,6 +1397,7 @@ void RtpTransceiver::OnNegotiationUpdate(
     if (!env_.field_trials().IsDisabled(
             "WebRTC-HeaderExtensionNegotiateMemory")) {
       header_extensions_to_negotiate_ = GetNegotiatedHeaderExtensions();
+      ReofferMandatoryHeaderExtensions(header_extensions_to_negotiate_);
     }
   } else if (sdp_type == SdpType::kOffer) {
     if (!env_.field_trials().IsDisabled(
@@ -1383,6 +1405,7 @@ void RtpTransceiver::OnNegotiationUpdate(
       header_extensions_for_rollback_ = header_extensions_to_negotiate_;
       header_extensions_to_negotiate_ =
           GetOfferedAndImplementedHeaderExtensions(content);
+      ReofferMandatoryHeaderExtensions(header_extensions_to_negotiate_);
     }
   } else if (sdp_type == SdpType::kRollback) {
     if (!env_.field_trials().IsDisabled(
@@ -1517,15 +1540,15 @@ void RtpTransceiver::SetChannelContent(
   batcher.AddWithFinalizer(
       [this, set_content = std::move(set_content),
        sender_parameters = std::move(sender_parameters)]() mutable
-          -> RTCErrorOr<ScopedOperationsBatcher::FinalizerTask> {
+          -> ScopedOperationsBatcher::BatchTaskResult {
         RTC_DCHECK_RUN_ON(context()->worker_thread());
         if (!channel_) {
           return RTCError::InvalidState() << "No channel";
         }
         RTCError result = std::move(set_content)();
-        if (!result.ok()) {
-          return result;
-        }
+        // Read back the parameters, and update the senders' caches, even if
+        // applying the content failed, since the media channel may have been
+        // partially updated before the failure.
         for (auto& entry : sender_parameters) {
           if (entry.ssrc != 0) {
             entry.parameters =
@@ -1533,7 +1556,7 @@ void RtpTransceiver::SetChannelContent(
                     entry.ssrc);
           }
         }
-        return ScopedOperationsBatcher::FinalizerTask(
+        ScopedOperationsBatcher::FinalizerTask finalizer(
             [sender_parameters = std::move(sender_parameters)]() mutable {
               for (auto& entry : sender_parameters) {
                 if (entry.parameters) {
@@ -1542,6 +1565,7 @@ void RtpTransceiver::SetChannelContent(
                 }
               }
             });
+        return {std::move(result), std::move(finalizer)};
       });
 }
 void RtpTransceiver::EnableChannel(bool enable) {
@@ -1635,6 +1659,30 @@ void RtpTransceiver::SetTransport(scoped_refptr<DtlsTransport> transport,
   for (auto& receiver : receivers_) {
     receiver->internal()->set_transport(transport);
   }
+}
+
+void RtpTransceiver::OnFrameDeliveredOnSignalingThread(
+    uint32_t ssrc,
+    const RtpPacketInfos& infos,
+    Timestamp timestamp) {
+  RTC_DCHECK_RUN_ON(thread_);
+  for (const auto& receiver : receivers_) {
+    if (receiver->internal()->ssrc_s() == ssrc) {
+      receiver->internal()->OnFrameDelivered(infos, timestamp);
+    }
+  }
+}
+
+absl::AnyInvocable<void(uint32_t ssrc, const RtpPacketInfos&, Timestamp) const>
+RtpTransceiver::GetOnFrameDeliveredCallback() {
+  TaskQueueBase* thread = thread_;
+  scoped_refptr<PendingTaskSafetyFlag> safety = signaling_thread_safety_;
+  return [thread, safety, this](uint32_t ssrc, const RtpPacketInfos& infos,
+                                Timestamp timestamp) {
+    thread->PostTask(SafeTask(safety, [this, ssrc, infos, timestamp]() {
+      OnFrameDeliveredOnSignalingThread(ssrc, infos, timestamp);
+    }));
+  };
 }
 
 }  // namespace webrtc
