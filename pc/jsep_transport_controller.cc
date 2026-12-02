@@ -511,12 +511,12 @@ void JsepTransportController::MaybeStartGathering_n() {
 void JsepTransportController::StartGatheringWithSharedIceGatherer(
     scoped_refptr<webrtc::IceGathererInterface> shared_ice_gatherer,
     bool discard_candidate_pool) {
-  // TODO(mutexlox, webrtc 158 merge): Should this become non-blocking?
   if (!network_thread_->IsCurrent()) {
-    network_thread_->BlockingCall([this, shared_ice_gatherer, discard_candidate_pool] {
-      StartGatheringWithSharedIceGatherer(std::move(shared_ice_gatherer));
-
-    });
+    network_thread_->PostTask(SafeTask(
+        network_safety_,
+        [this, shared_ice_gatherer, discard_candidate_pool] {
+          StartGatheringWithSharedIceGatherer(std::move(shared_ice_gatherer), discard_candidate_pool);
+        }));
     return;
   }
 
@@ -533,11 +533,12 @@ void JsepTransportController::StartGatheringWithSharedIceGatherer(
 
 // RingRTC change to add RegatherOnAllNetworks()
 void JsepTransportController::RegatherOnAllNetworks() {
-  // TODO(mutexlox, webrtc 158 merge): Should this become non-blocking?
   if (!network_thread_->IsCurrent()) {
-    network_thread_->BlockingCall([this] {
-      RegatherOnAllNetworks();
-    });
+    network_thread_->PostTask(SafeTask(
+        network_safety_,
+        [this] {
+          RegatherOnAllNetworks();
+        }));
     return;
   }
   for (auto& dtls : GetDtlsTransports()) {

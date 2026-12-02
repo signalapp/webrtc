@@ -325,7 +325,9 @@ declare_args() {
   rtc_disable_metrics = false
 
   # Allows for rust targets.
-  rtc_rust = true
+  # RingRTC change: disable due to link errors.
+  # TODO: Fix those and re-enable
+  rtc_rust = false
 
   # Enables PSNR calculation for video getStats.
   rtc_video_psnr = true

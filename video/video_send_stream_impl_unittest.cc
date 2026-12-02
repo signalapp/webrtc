@@ -1231,6 +1231,8 @@ TEST_F(VideoSendStreamImplTest, GeneratesKeyframePerStreamWhenFeatureEnabled) {
 
   VideoEncoderConfig encoder_config = TestVideoEncoderConfig();
   encoder_config.simulcast_layers.push_back(VideoStream());  // total 2 layers
+  // RingRTC change to enable per-layer PLI for screen sharing
+  encoder_config.content_type = VideoEncoderConfig::ContentType::kScreen;
   auto video_send_stream =
       CreateVideoSendStreamImpl(std::move(encoder_config), &field_trials);
 

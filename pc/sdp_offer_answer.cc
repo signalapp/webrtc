@@ -3228,7 +3228,8 @@ void SdpOfferAnswerHandler::DoSetLocalDescription(
 
   // RingRTC change to support ICE forking
   if (pc_->shared_ice_gatherer()) {
-    transport_controller_s()->StartGatheringWithSharedIceGatherer(pc_->shared_ice_gatherer());
+    transport_controller_s()->StartGatheringWithSharedIceGatherer(pc_->shared_ice_gatherer(),
+                                                                  /*discard_candidate_pool=*/is_answer);
   } else {
     // For an answer, the candidate pool is discarded as well. This must happen
     // after gathering has started, otherwise the new transports can't take

@@ -460,8 +460,8 @@ void LogMessage::ConfigureLogging(absl::string_view params) {
 void LogMessage::UpdateMinLogSeverity()
     RTC_EXCLUSIVE_LOCKS_REQUIRED(GetLoggingLock()) {
   LoggingSeverity min_sev = g_dbg_sev.load(std::memory_order_relaxed);
-  const LoggingConfig& config = GetLoggingConfig();
   // RingRTC change to use global logging configuration.
+  // const LoggingConfig& config = GetLoggingConfig();
   // min_sev = std::min(min_sev, config.min_severity());
   for (LogSink* entry = streams_; entry != nullptr; entry = entry->next_) {
     min_sev = std::min(min_sev, entry->min_severity_);

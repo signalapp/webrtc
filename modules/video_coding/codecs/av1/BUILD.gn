@@ -170,6 +170,8 @@ if (rtc_include_tests) {
     ]
   }
 
+  # RingRTC change to allow compiling out libaom unit tests
+  if (enable_libaom) {
   rtc_cc_test("libaom_av1_encoder_unittest") {
     sources = [ "libaom_av1_encoder_unittest.cc" ]
     deps = [
@@ -272,5 +274,7 @@ if (rtc_include_tests) {
       "../../../../rtc_base:checks",
       "../../../../test:test_support",
     ]
+  }
+  # RingRTC change to allow compiling out libaom unit tests
   }
 }

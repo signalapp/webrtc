@@ -135,8 +135,7 @@ class PeerConnectionFactoryWithOwnedThreads
     //  https://cs.chromium.org/chromium/src/third_party/webrtc/examples/objcnativeapi/objc/objc_call_client.mm?q=CreateModularPeerConnectionFactory%5C(&dr=C&l=104
     //  https://cs.chromium.org/chromium/src/third_party/webrtc/examples/androidnativeapi/jni/android_call_client.cc?q=CreatePeerConnectionFactory%5C(&dr=C&l=141
 
-    auto network_thread = CreateAndStartNetworkThread("Network-Thread");
-    auto worker_thread = CreateAndStartNonNetworkThread("Worker-Thread");
+    auto network_thread = CreateAndStartNetworkThread("Worker-Network-Thread");
     auto signaling_thread = CreateAndStartNonNetworkThread("Signaling-Thread");
     auto env = CreateEnvironment(
         std::make_unique<webrtc::FieldTrials>(field_trials_string));
@@ -147,16 +146,15 @@ class PeerConnectionFactoryWithOwnedThreads
 
     PeerConnectionFactoryDependencies dependencies;
     dependencies.network_thread = network_thread.get();
-    dependencies.worker_thread = worker_thread.get();
     dependencies.signaling_thread = signaling_thread.get();
     dependencies.event_log_factory = std::make_unique<RtcEventLogFactory>();
     dependencies.env = env;
 
-    // The audio device module must be created (and destroyed) on the _worker_
+    // The audio device module must be created (and destroyed) on the _network_
     // thread. It is safe to release the reference on this thread, however,
     // because the PeerConnectionFactory keeps its own reference.
     auto adm =
-        worker_thread->BlockingCall([&]() -> scoped_refptr<AudioDeviceModule> {
+        network_thread->BlockingCall([&]() -> scoped_refptr<AudioDeviceModule> {
           return RingRTCAudioDeviceModule::Create(
               audio_config_borrowed->rust_adm_borrowed,
               audio_config_borrowed->rust_audio_device_callbacks);
@@ -188,7 +186,7 @@ class PeerConnectionFactoryWithOwnedThreads
 
     auto factory = CreateModularPeerConnectionFactory(std::move(dependencies));
     return make_ref_counted<PeerConnectionFactoryWithOwnedThreads>(
-        std::move(factory), std::move(network_thread), std::move(worker_thread),
+        std::move(factory), std::move(network_thread),
         std::move(signaling_thread), std::move(injectable_network),
         audio_config_borrowed->free_adm_cb,
         audio_config_borrowed->rust_adm_borrowed);
@@ -210,14 +208,12 @@ class PeerConnectionFactoryWithOwnedThreads
   PeerConnectionFactoryWithOwnedThreads(
       scoped_refptr<PeerConnectionFactoryInterface> factory,
       std::unique_ptr<Thread> owned_network_thread,
-      std::unique_ptr<Thread> owned_worker_thread,
       std::unique_ptr<Thread> owned_signaling_thread,
       std::unique_ptr<rffi::InjectableNetwork> injectable_network,
       void (*free_adm_cb)(const void*),
       void* rust_adm_borrowed)
       : adm_cleanup_(free_adm_cb, rust_adm_borrowed),
         owned_network_thread_(std::move(owned_network_thread)),
-        owned_worker_thread_(std::move(owned_worker_thread)),
         owned_signaling_thread_(std::move(owned_signaling_thread)),
         injectable_network_(std::move(injectable_network)),
         factory_(std::move(factory)) {}
@@ -241,7 +237,6 @@ class PeerConnectionFactoryWithOwnedThreads
   // This must be destroyed last.
   AudioDeviceModuleCleanup adm_cleanup_;
   const std::unique_ptr<Thread> owned_network_thread_;
-  const std::unique_ptr<Thread> owned_worker_thread_;
   const std::unique_ptr<Thread> owned_signaling_thread_;
   std::unique_ptr<rffi::InjectableNetwork> injectable_network_;
   const scoped_refptr<PeerConnectionFactoryInterface> factory_;
