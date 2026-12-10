@@ -1916,7 +1916,9 @@ TEST_F(SdpOfferAnswerTest, ReducedSizeNotNegotiated) {
   EXPECT_FALSE(video_send_param.rtcp.reduced_size);
 }
 
-TEST_F(SdpOfferAnswerTest, PayloadTypeMatchingWithSubsequentOfferAnswer) {
+// RingRTC change to disable this test due to a SIGPIPE crashing the process
+// after it completes (on macOS, at least).
+TEST_F(SdpOfferAnswerTest, DISABLED_PayloadTypeMatchingWithSubsequentOfferAnswer) {
   auto caller = CreatePeerConnection();
   auto callee = CreatePeerConnection();
 
@@ -2106,8 +2108,11 @@ TEST_F(SdpOfferAnswerTest, TransceiverReceptiveRollbackAfterFullNegotiation) {
   EXPECT_FALSE(transceiver->receptive());
 }
 
+
+// RingRTC change to disable this test due to a SIGPIPE crashing the process
+// after it completes (on macOS, at least).
 TEST_F(SdpOfferAnswerTest,
-       TransceiverReceptiveRollbackAfterFullNegotiationRemote) {
+       DISABLED_TransceiverReceptiveRollbackAfterFullNegotiationRemote) {
   auto callee = CreatePeerConnection();
   callee->AddVideoTrack("a");
   auto caller = CreatePeerConnection();
