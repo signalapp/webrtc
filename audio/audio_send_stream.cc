@@ -917,18 +917,21 @@ void AudioSendStream::RegisterCngPayloadType(int payload_type,
 void AudioSendStream::ConfigureEncoder(const webrtc::AudioEncoder::Config& config) {
   RTC_DCHECK_RUN_ON(&worker_thread_checker_);
 
-  if (config.adaptation > 0) {
-    // Let BWE changes move the bitrate between the configured min and max.
+  if (config.enable_adaptation) {
+    // Give the allocator the configured ranges. The controller sets the
+    // bitrate and frame length itself.
     config_.min_bitrate_bps = config.min_bitrate_bps;
     config_.max_bitrate_bps = config.max_bitrate_bps;
+    frame_length_range_ = {{TimeDelta::Millis(config.min_packet_size_ms),
+                            TimeDelta::Millis(config.max_packet_size_ms)}};
   } else {
-    // This makes it so that if BWE changes cause us to change the bitrate,
-    // it doesn't actually change.
+    // Pin the allocator to the initial bitrate and frame length, so that
+    // allocations leave the bitrate unchanged.
     config_.min_bitrate_bps = config.initial_bitrate_bps;
     config_.max_bitrate_bps = config.initial_bitrate_bps;
+    frame_length_range_ = {{TimeDelta::Millis(config.initial_packet_size_ms),
+                            TimeDelta::Millis(config.initial_packet_size_ms)}};
   }
-  frame_length_range_ = {{TimeDelta::Millis(config.initial_packet_size_ms),
-                          TimeDelta::Millis(config.initial_packet_size_ms)}};
   channel_send_->CallEncoder([&](AudioEncoder* encoder) {
     if (!encoder->Configure(config)) {
       RTC_LOG(LS_INFO) << "Failed to configure audio send stream";

@@ -78,6 +78,7 @@ void StatsObserverRffi::OnStatsDelivered(
       audio_sender.ssrc = stat->ssrc.value_or(0);
       audio_sender.packets_sent = stat->packets_sent.value_or(0);
       audio_sender.bytes_sent = stat->bytes_sent.value_or(0);
+      audio_sender.target_bitrate = stat->target_bitrate.value_or(0.0);
 
       if (stat->remote_id.has_value()) {
         auto remote_stat =

@@ -299,6 +299,10 @@ class ChannelSend : public ChannelSendInterface,
 
   PacketRouter* packet_router_ RTC_GUARDED_BY(worker_thread_) = nullptr;
   const std::unique_ptr<RtpPacketSenderProxy> rtp_packet_pacer_proxy_;
+  // RingRTC change to implement audio adaptation.
+  // The RTT count of the last report block, to tell when it has a new RTT.
+  size_t num_rtts_ RTC_GUARDED_BY(worker_thread_) = 0;
+  // End RingRTC change to implement audio adaptation.
 
   RTC_NO_UNIQUE_ADDRESS SequenceChecker construction_thread_;
 
@@ -704,6 +708,15 @@ int ChannelSend::GetTargetBitrate() const {
 }
 
 void ChannelSend::OnReportBlockDataUpdated(ReportBlockData report_block) {
+  // RingRTC change to implement audio adaptation.
+  RTC_DCHECK_RUN_ON(worker_thread_);
+  // Pass the RTT only when this report block measured a new one, and before
+  // the loss, so that the encoder applies them together.
+  if (report_block.num_rtts() != num_rtts_) {
+    num_rtts_ = report_block.num_rtts();
+    OnReceivedRtt(report_block.last_rtt().ms());
+  }
+  // End RingRTC change to implement audio adaptation.
   float packet_loss_rate = report_block.fraction_lost();
   CallEncoderAsync([packet_loss_rate](AudioEncoder* encoder) {
     encoder->OnReceivedUplinkPacketLossFraction(packet_loss_rate);
@@ -716,13 +729,9 @@ void ChannelSend::ReceivedRTCPPacket(const uint8_t* data, size_t length) {
   // Deliver RTCP packet to RTP/RTCP module for parsing
   rtp_rtcp_->IncomingRtcpPacket(std::span(data, length));
 
-  std::optional<TimeDelta> rtt = rtp_rtcp_->LastRtt();
-  if (!rtt.has_value()) {
-    // Waiting for valid RTT.
-    return;
-  }
-
-  OnReceivedRtt(rtt->ms());
+  // RingRTC change to implement audio adaptation.
+  // The encoder gets new RTTs from OnReportBlockDataUpdated() instead.
+  // End RingRTC change to implement audio adaptation.
 }
 
 void ChannelSend::SetInputMute(bool enable) {

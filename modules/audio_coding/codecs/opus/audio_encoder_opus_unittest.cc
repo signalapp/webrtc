@@ -316,6 +316,10 @@ TEST_P(AudioEncoderOpusTest, InvokeAudioNetworkAdaptorOnReceivedRtt) {
   constexpr int kRtt = 30;
   EXPECT_CALL(*states->mock_audio_network_adaptor, SetRtt(kRtt));
   states->encoder->OnReceivedRtt(kRtt);
+  // RingRTC change to implement audio adaptation.
+  // The loss is passed in after the RTT because the test expects a decision.
+  states->encoder->OnReceivedUplinkPacketLossFraction(0.0f);
+  // End RingRTC change to implement audio adaptation.
 
   CheckEncoderRuntimeConfig(states->encoder.get(), config);
 }

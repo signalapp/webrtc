@@ -15,6 +15,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
+// RingRTC change to implement audio adaptation.
+#include <map>
+// End RingRTC change to implement audio adaptation.
 #include <memory>
 #include <optional>
 #include <span>
@@ -35,6 +38,10 @@
 #include "api/units/timestamp.h"
 #include "common_audio/smoothing_filter.h"
 #include "modules/audio_coding/audio_network_adaptor/audio_network_adaptor_impl.h"
+// RingRTC change to implement audio adaptation.
+#include "modules/audio_coding/audio_network_adaptor/bottleneck_controller.h"
+#include "modules/audio_coding/audio_network_adaptor/controller.h"
+// End RingRTC change to implement audio adaptation.
 #include "modules/audio_coding/audio_network_adaptor/controller_manager.h"
 #include "modules/audio_coding/audio_network_adaptor/include/audio_network_adaptor.h"
 #include "modules/audio_coding/codecs/opus/audio_coder_opus_common.h"
@@ -494,6 +501,13 @@ void AudioEncoderOpusImpl::OnReceivedUplinkPacketLossFraction(
   if (audio_network_adaptor_) {
     audio_network_adaptor_->SetUplinkPacketLossFraction(
         uplink_packet_loss_fraction);
+    // RingRTC change to implement audio adaptation.
+    RTC_LOG(LS_WARNING) << "ringrtc_adapt!,audio,report,"
+                        << uplink_packet_loss_fraction << ","
+                        << (report_rtt_ms_ ? std::to_string(*report_rtt_ms_)
+                                           : "");
+    report_rtt_ms_.reset();
+    // End RingRTC change to implement audio adaptation.
     ApplyAudioNetworkAdaptor();
   }
   packet_loss_fraction_smoother_->AddSample(uplink_packet_loss_fraction,
@@ -523,8 +537,12 @@ void AudioEncoderOpusImpl::OnReceivedUplinkAllocation(
           << target_audio_bitrate_bps << " bps is ignored.";
       return;
     }
-    const int overhead_bps = static_cast<int>(
-        *overhead_bytes_per_packet_ * 8 * 100 / Num10MsFramesInNextPacket());
+    // RingRTC change to configure opus
+    // Use the queued frame length, since Configure() only applies it at the
+    // next encode.
+    const int overhead_bps = static_cast<int>(*overhead_bytes_per_packet_ * 8 *
+                                              1000 / next_frame_length_ms_);
+    // End RingRTC change to configure opus
     SetTargetBitrate(
         std::min(AudioEncoderOpusConfig::kMaxBitrateBps,
                  std::max(AudioEncoderOpusConfig::kMinBitrateBps,
@@ -536,7 +554,10 @@ void AudioEncoderOpusImpl::OnReceivedRtt(int rtt_ms) {
   if (!audio_network_adaptor_)
     return;
   audio_network_adaptor_->SetRtt(rtt_ms);
-  ApplyAudioNetworkAdaptor();
+  // RingRTC change to implement audio adaptation.
+  // Apply and log the RTT with the loss of the same report, which comes next.
+  report_rtt_ms_ = rtt_ms;
+  // End RingRTC change to implement audio adaptation.
 }
 
 void AudioEncoderOpusImpl::OnReceivedOverhead(
@@ -758,10 +779,37 @@ void AudioEncoderOpusImpl::SetTargetBitrate(int bits_per_second) {
 void AudioEncoderOpusImpl::ApplyAudioNetworkAdaptor() {
   auto config = audio_network_adaptor_->GetEncoderRuntimeConfig();
 
-  if (config.bitrate_bps)
+  // RingRTC change to implement audio adaptation.
+  // Log bitrate and frame length changes.
+  if (config.bitrate_bps) {
+    const int before = config_.bitrate_bps.value_or(0);
     SetTargetBitrate(*config.bitrate_bps);
-  if (config.frame_length_ms)
+    const int after = config_.bitrate_bps.value_or(0);
+    if (after != before) {
+      RTC_LOG(LS_WARNING) << "ringrtc_adapt!,audio,out_bitrate," << before
+                          << "," << after;
+    }
+  }
+  if (config.frame_length_ms) {
+    const int before = next_frame_length_ms_;
     SetFrameLength(*config.frame_length_ms);
+    if (next_frame_length_ms_ != before) {
+      RTC_LOG(LS_WARNING) << "ringrtc_adapt!,audio,out_ptime," << before << ","
+                          << next_frame_length_ms_;
+    }
+  }
+  // The controller's uplink_packet_loss_fraction is the loss floor that sizes
+  // DRED.
+  const float loss_floor =
+      std::max(configured_loss_floor_,
+               config.uplink_packet_loss_fraction.value_or(0.0f));
+  if (loss_floor != min_packet_loss_rate_) {
+    min_packet_loss_rate_ = loss_floor;
+    SetProjectedPacketLossRate(packet_loss_fraction_smoother_->GetAverage());
+    RTC_LOG(LS_WARNING) << "ringrtc_adapt!,audio,loss_floor,"
+                        << min_packet_loss_rate_;
+  }
+  // End RingRTC change to implement audio adaptation.
   if (config.enable_dtx)
     SetDtx(*config.enable_dtx);
   if (config.num_channels)
@@ -780,6 +828,30 @@ AudioEncoderOpusImpl::DefaultAudioNetworkAdaptorCreator(
           GetDtx()));
 }
 
+// RingRTC change to implement audio adaptation.
+std::unique_ptr<AudioNetworkAdaptor>
+AudioEncoderOpusImpl::CreateBottleneckAudioNetworkAdaptor(
+    const webrtc::AudioEncoder::Config& config) const {
+  std::vector<std::unique_ptr<Controller>> controllers;
+  controllers.push_back(std::make_unique<BottleneckController>(
+      env_,
+      BottleneckController::Bitrates(config.min_bitrate_bps,
+                                     config.initial_bitrate_bps,
+                                     config.max_bitrate_bps),
+      config.initial_packet_size_ms,
+      BottleneckController::SevereFrameLength(config.initial_packet_size_ms,
+                                              supported_frame_lengths_ms())));
+  return std::make_unique<AudioNetworkAdaptorImpl>(
+      env_, std::make_unique<ControllerManagerImpl>(
+                env_,
+                ControllerManagerImpl::Config(
+                    /*min_reordering_time_ms=*/0,
+                    /*min_reordering_squared_distance=*/0.0f),
+                std::move(controllers),
+                std::map<const Controller*, std::pair<int, float>>{}));
+}
+// End RingRTC change to implement audio adaptation.
+
 void AudioEncoderOpusImpl::MaybeUpdateUplinkBandwidth() {
   if (audio_network_adaptor_) {
     Timestamp now = env_.clock().CurrentTime();
@@ -791,6 +863,10 @@ void AudioEncoderOpusImpl::MaybeUpdateUplinkBandwidth() {
       if (smoothed_bitrate)
         audio_network_adaptor_->SetUplinkBandwidth(*smoothed_bitrate);
       bitrate_smoother_last_update_time_ = now.ms();
+      // RingRTC change to implement audio adaptation.
+      // Decide at this interval too, not only when a metric arrives.
+      ApplyAudioNetworkAdaptor();
+      // End RingRTC change to implement audio adaptation.
     }
   }
 }
@@ -839,15 +915,27 @@ bool AudioEncoderOpusImpl::Configure(const webrtc::AudioEncoder::Config& config)
     config_.dnn_weights_length = 0;
   }
 
-  min_packet_loss_rate_ = config.min_packet_loss_percent / 100.0f;
+  // Keep the configured floor to restore when the controller lowers its own.
+  configured_loss_floor_ = config.min_packet_loss_percent / 100.0f;
+  min_packet_loss_rate_ = configured_loss_floor_;
   if (config.min_packet_loss_percent > 0) {
     // Start with the given minimum packet loss rate.
     SetProjectedPacketLossRate(min_packet_loss_rate_);
   }
 
-  if (config.adaptation > 0) {
-    RTC_LOG(LS_WARNING) << "ringrtc_adapt!,audio,0," << config.initial_bitrate_bps
-                        << "," << config.initial_packet_size_ms;
+  audio_network_adaptor_.reset(nullptr);
+  if (config.enable_adaptation) {
+    // Must be set before the adaptor is created.
+    SetReceiverFrameLengthRange(config.min_packet_size_ms,
+                                config.max_packet_size_ms);
+    RTC_LOG(LS_WARNING) << "ringrtc_adapt!,audio,config,"
+                        << config.initial_bitrate_bps << ","
+                        << config.min_bitrate_bps << ","
+                        << config.max_bitrate_bps << ","
+                        << config.initial_packet_size_ms << ","
+                        << config.min_packet_size_ms << ","
+                        << config.max_packet_size_ms;
+    audio_network_adaptor_ = CreateBottleneckAudioNetworkAdaptor(config);
   }
 
   if (WebRtcOpus_SetBandwidth(inst_, config.bandwidth) == -1) {

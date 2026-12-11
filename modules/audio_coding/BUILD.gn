@@ -378,6 +378,10 @@ rtc_library("audio_network_adaptor") {
     "audio_network_adaptor/audio_network_adaptor_impl.h",
     "audio_network_adaptor/bitrate_controller.cc",
     "audio_network_adaptor/bitrate_controller.h",
+    # RingRTC change to implement audio adaptation.
+    "audio_network_adaptor/bottleneck_controller.cc",
+    "audio_network_adaptor/bottleneck_controller.h",
+    # End RingRTC change to implement audio adaptation.
     "audio_network_adaptor/channel_controller.cc",
     "audio_network_adaptor/channel_controller.h",
     "audio_network_adaptor/controller.cc",
@@ -407,11 +411,18 @@ rtc_library("audio_network_adaptor") {
     "../../api/audio_codecs:audio_codecs_api",
     "../../api/environment",
     "../../api/rtc_event_log",
+    # RingRTC change to implement audio adaptation.
+    "../../api/units:time_delta",
+    "../../api/units:timestamp",
+    # End RingRTC change to implement audio adaptation.
     "../../common_audio",
     "../../logging:rtc_event_audio",
     "../../rtc_base:checks",
     "../../rtc_base:logging",
     "../../rtc_base:protobuf_utils",
+    # RingRTC change to implement audio adaptation.
+    "../../rtc_base:rtc_numerics",
+    # End RingRTC change to implement audio adaptation.
     "../../rtc_base:safe_conversions",
     "../../rtc_base/system:file_wrapper",
     "../../system_wrappers",
@@ -1328,6 +1339,9 @@ if (rtc_include_tests) {
       ":audio_vector_unittest",
       ":background_noise_unittest",
       ":bitrate_controller_unittest",
+      # RingRTC change to implement audio adaptation.
+      ":bottleneck_controller_unittest",
+      # End RingRTC change to implement audio adaptation.
       ":buffer_level_filter_unittest",
       ":builtin_audio_decoder_factory_unittest",
       ":builtin_audio_encoder_factory_unittest",
@@ -1511,6 +1525,23 @@ if (rtc_include_tests) {
       "../../test:test_support",
     ]
   }
+
+  # RingRTC change to implement audio adaptation.
+  rtc_cc_test("bottleneck_controller_unittest") {
+    defines = audio_coding_defines
+    sources = [ "audio_network_adaptor/bottleneck_controller_unittest.cc" ]
+    deps = [
+      ":audio_network_adaptor",
+      ":audio_network_adaptor_config",
+      "../../api/environment",
+      "../../api/units:time_delta",
+      "../../api/units:timestamp",
+      "../../system_wrappers",
+      "../../test:create_test_environment",
+      "../../test:test_support",
+    ]
+  }
+  # End RingRTC change to implement audio adaptation.
 
   rtc_cc_test("channel_controller_unittest") {
     defines = audio_coding_defines

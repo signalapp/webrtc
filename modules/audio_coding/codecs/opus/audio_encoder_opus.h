@@ -152,6 +152,10 @@ class AudioEncoderOpusImpl final : public AudioEncoder {
   void ApplyAudioNetworkAdaptor();
   std::unique_ptr<AudioNetworkAdaptor> DefaultAudioNetworkAdaptorCreator(
       absl::string_view config_string) const;
+  // RingRTC change to implement audio adaptation.
+  std::unique_ptr<AudioNetworkAdaptor> CreateBottleneckAudioNetworkAdaptor(
+      const webrtc::AudioEncoder::Config& config) const;
+  // End RingRTC change to implement audio adaptation.
 
   void MaybeUpdateUplinkBandwidth();
 
@@ -167,6 +171,12 @@ class AudioEncoderOpusImpl final : public AudioEncoder {
   float packet_loss_rate_;
   // RingRTC change to support Opus DRED
   float min_packet_loss_rate_;
+  // RingRTC change to implement audio adaptation.
+  // The configured loss floor, which the controller can raise.
+  float configured_loss_floor_ = 0.0f;
+  // The new RTT of the report whose loss comes next.
+  std::optional<int> report_rtt_ms_;
+  // End RingRTC change to implement audio adaptation.
   std::vector<int16_t> input_buffer_;
   OpusEncInst* inst_;
   uint32_t first_timestamp_in_buffer_;
